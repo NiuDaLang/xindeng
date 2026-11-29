@@ -103,6 +103,14 @@
             </div>
         </div>
 
+        {% if v.productvariationgallery_set.all %}
+        <div class="flex gap-1 mt-2">
+            {% for g in v.productvariationgallery_set.all|slice:":4" %}
+            <img src="{{ g.image.url }}" class="w-10 h-10 object-cover rounded border border-base-200">
+            {% endfor %}
+        </div>
+        {% endif %}
+
         <div class="flex flex-wrap justify-end gap-2 mt-3 pt-3 border-t border-base-200/60">
             <div class="vault-btn-wrapper" {% if not product.is_digital %}style="display:none;"{% endif %}>
                 {% if v.pending_vault_upload_count %}

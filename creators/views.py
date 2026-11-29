@@ -11,10 +11,10 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from accounts.models import Address, Account
+from accounts.models import Address, Account, Perk
 from store.models import (
     Product, ProductGallery, ProductVariation, ProductReviewLog,
-    ArtisanVaultUpload
+    ArtisanVaultUpload, ProductVariationGallery, VariationCampaignEnrolment
 )
 from orders.models import OrderProduct, TrackingNumber
 
@@ -27,7 +27,7 @@ from .models import CreatorProfile, CraftType, ArtisanChatMessage, ArtisanAdminM
 from django.conf import settings
 import os
 from blog.models import Post, BlogPostReviewLog
-from django.db.models import Q, Prefetch, Max, Count
+from django.db.models import Q, Prefetch, Max, Count, Sum
 from django.core.paginator import Paginator
 from accounts.data import DESTINATIONS_MAINLAND_CHINA
 
@@ -863,8 +863,6 @@ def dashboard_dispatch_line(request, line_id):
 @require_POST
 def dashboard_variation_unenrol_campaign(request, product_pk, variation_pk, enrolment_pk):
     profile = request.user.creator_profile
-    from store.models import ProductVariation, VariationCampaignEnrolment
-    from django.utils import timezone
 
     variation = get_object_or_404(
         ProductVariation, pk=variation_pk, product__creator=profile,
@@ -949,11 +947,6 @@ def dashboard_product_campaigns(request, product_pk):
             "｜Only published products can manage campaign enrolments.",
         )
         return redirect("a_dashboard_products")
-
-    from accounts.models import Perk
-    from store.models import VariationCampaignEnrolment
-    from django.db.models import Prefetch, Q
-    from django.utils import timezone
 
     now = timezone.now()
 
@@ -1064,9 +1057,6 @@ def dashboard_variation_enrol_campaign(request, product_pk, variation_pk, perk_p
     trail on VariationCampaignEnrolment.enrolled_by is for.
     """
     profile = request.user.creator_profile
-    from accounts.models import Perk
-    from store.models import ProductVariation, VariationCampaignEnrolment
-    from django.utils import timezone
 
     product = get_object_or_404(
         Product, pk=product_pk, creator=profile, is_deleted=False,
@@ -1896,6 +1886,9 @@ def dashboard_product_variation_add(request, pk):
             variation = form.save(commit=False)
             variation.product = product
             variation.save()
+            for f in request.FILES.getlist('variation_gallery_images'):
+                ProductVariationGallery.objects.create(product_variation=variation, image=f)
+
     except IntegrityError:
         return JsonResponse(
             {'error': '此款式組合已存在，請勿重複。｜A variation with this combination already exists.'},
@@ -1903,6 +1896,42 @@ def dashboard_product_variation_add(request, pk):
         )
 
     # Return the refreshed cards partial
+    variations = product.variations.all().order_by('created_date')
+    return render(request, 'artisans/dashboard/partials/_product_variation_cards.html', {
+        'product': product,
+        'variations': variations,
+    })
+
+
+@artisan_required
+@require_POST
+def dashboard_product_variation_edit(request, pk, variation_pk):
+    profile = request.user.creator_profile
+    product = get_object_or_404(Product, pk=pk, creator=profile, is_deleted=False)
+
+    if not product.is_editable_by_artisan:
+        return JsonResponse(
+            {'error': '此作品目前無法編輯。｜Product cannot be edited now.'},
+            status=403,
+        )
+
+    variation = get_object_or_404(ProductVariation, pk=variation_pk, product=product)
+    form = ProductVariationForm(request.POST, request.FILES, instance=variation)
+    form._product = product
+    if not form.is_valid():
+        return JsonResponse({'errors': form.errors}, status=400)
+
+    try:
+        with transaction.atomic():
+            form.save()
+            for f in request.FILES.getlist('variation_gallery_images'):
+                ProductVariationGallery.objects.create(product_variation=variation, image=f)
+    except IntegrityError:
+        return JsonResponse(
+            {'error': '此款式組合已存在，請勿重複。｜A variation with this combination already exists.'},
+            status=400,
+        )
+
     variations = product.variations.all().order_by('created_date')
     return render(request, 'artisans/dashboard/partials/_product_variation_cards.html', {
         'product': product,
@@ -2127,40 +2156,6 @@ def dashboard_product_withdraw(request, pk):
 
 @artisan_required
 @require_POST
-def dashboard_product_variation_edit(request, pk, variation_pk):
-    profile = request.user.creator_profile
-    product = get_object_or_404(Product, pk=pk, creator=profile, is_deleted=False)
-
-    if not product.is_editable_by_artisan:
-        return JsonResponse(
-            {'error': '此作品目前無法編輯。｜Product cannot be edited now.'},
-            status=403,
-        )
-
-    variation = get_object_or_404(ProductVariation, pk=variation_pk, product=product)
-    form = ProductVariationForm(request.POST, request.FILES, instance=variation)
-    form._product = product
-    if not form.is_valid():
-        return JsonResponse({'errors': form.errors}, status=400)
-
-    try:
-        with transaction.atomic():
-            form.save()
-    except IntegrityError:
-        return JsonResponse(
-            {'error': '此款式組合已存在，請勿重複。｜A variation with this combination already exists.'},
-            status=400,
-        )
-
-    variations = product.variations.all().order_by('created_date')
-    return render(request, 'artisans/dashboard/partials/_product_variation_cards.html', {
-        'product': product,
-        'variations': variations,
-    })
-
-
-@artisan_required
-@require_POST
 def dashboard_product_delete(request, pk):
     profile = request.user.creator_profile
     product = get_object_or_404(Product, pk=pk, creator=profile, is_deleted=False)
@@ -2209,6 +2204,22 @@ def dashboard_product_stock_edit(request, pk):
                     new_stock = int(request.POST[field_name])
                 except (ValueError, TypeError):
                     continue
+
+                reserved = (
+                    OrderProduct.objects
+                    .filter(product_variation=v, is_dispatched=False)
+                    .filter(order__is_ordered=True)  # 僅計已付款訂單（Hold_Pending 自動排除）
+                    .exclude(order__order_status__in=["Cancelled", "Refunded"])
+                    .aggregate(total=Sum("quantity"))["total"] or 0
+                )
+                if new_stock < reserved:
+                    messages.error(
+                        request,
+                        f"{v.get_sku()} 尚有 {reserved} 件已付款未發貨訂單，庫存不可低於此數。"
+                        f"｜{reserved} paid, undispatched order(s) exist; stock cannot go below this."
+                    )
+                    continue
+
                 if new_stock < 0:
                     new_stock = 0
                 if new_stock != v.stock:

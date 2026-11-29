@@ -38,7 +38,7 @@
 
     <!-- SECTION 1: Featured Image -->
     <section class="bg-white border border-base-200/60 rounded-2xl p-6">
-        <h2 class="font-serif text-lg tracking-wide mb-4 pb-3 border-b border-base-200/60 flex text-center">
+        <h2 class="font-serif text-lg tracking-wide mb-4 pb-3 border-b border-base-200/60 flex items-center gap-1.5">
             Featured Image｜主視覺 {% help_button 'featured_image' %}
         </h2>
         <div class="flex items-start gap-4">
@@ -67,7 +67,7 @@
 
     <!-- SECTION 2: Gallery Images -->
     <section class="bg-white border border-base-200/60 rounded-2xl p-6">
-        <h2 class="font-serif text-lg tracking-wide mb-4 pb-3 border-b border-base-200/60 flex text-center">
+        <h2 class="font-serif text-lg tracking-wide mb-4 pb-3 border-b border-base-200/60 flex items-center gap-1.5">
             Gallery Images｜作品相簿 {% help_button 'gallery' %}
         </h2>
         <p class="text-xs text-base-content/50 mb-3">
@@ -112,7 +112,7 @@
         </div>
 
         <div>
-            <label class="label text-xs uppercase tracking-wider opacity-60 flex text-center">
+            <label class="label text-xs uppercase tracking-wider opacity-60 flex items-center">
                 Craft Types｜工藝類型 {% help_button 'craft_types' %}
             </label>
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -125,7 +125,7 @@
         </div>
 
         <div>
-            <label class="label text-xs uppercase tracking-wider opacity-60 flex text-center">
+            <label class="label text-xs uppercase tracking-wider opacity-60 flex items-center">
                 HS Code｜海關商品編碼
                 <span class="text-[10px] normal-case tracking-normal opacity-60 ml-1">（可選 / optional）</span>
                 {% help_button 'hs_code' %}
@@ -143,7 +143,7 @@
         </div>
 
         <div>
-            <label class="label text-xs uppercase tracking-wider opacity-60 flex text-center">
+            <label class="label text-xs uppercase tracking-wider opacity-60 flex items-center">
                 Tags｜標籤 {% help_button 'tags' %}
             </label>
             <p class="text-[10px] opacity-50 mb-2">
@@ -212,7 +212,7 @@
     <!-- SECTION 6: Recommendation Metadata -->
     <section class="bg-white border border-base-200/60 rounded-2xl p-6 space-y-4">
         <div class="pb-3 border-b border-base-200/60">
-            <h2 class="font-serif text-lg tracking-wide flex text-center">
+            <h2 class="font-serif text-lg tracking-wide flex items-center">
                 Recommendation Metadata｜推薦標籤（可選）{% help_button 'rec_metadata' %}
             </h2>
             <p class="text-xs text-base-content/50 mt-1">
@@ -395,14 +395,20 @@
                     <p class="text-[10px] text-info mt-1">{{ variation_form.image_ratio_hint }}</p>
                     {% endif %}
                 </div>
-
+                <div class="sm:col-span-2">
+                    <div class="sm:col-span-2">
+                        <label class="label text-xs">Variation Gallery Images｜款式相簿（可選，可上傳多張）</label>
+                        <input type="file" name="variation_gallery_images" multiple accept="image/*"
+                            class="file-input file-input-bordered file-input-sm w-full">
+                    </div>
+                </div>
             </div>
 
             <div id="variation-form-errors" class="text-xs text-error mt-3"></div>
 
             <div class="modal-action">
                 <button type="button"
-                        onclick="document.getElementById('variation-modal').close()"
+                        onclick="clearVariationFormFileInputs(); document.getElementById('variation-modal').close()"
                         class="btn btn-ghost btn-sm">
                     Cancel｜取消
                 </button>
@@ -490,6 +496,11 @@
         if (!form) return;
 
         form.reset();
+        const primary = form.querySelector('[name="images"]');
+        const gallery = form.querySelector('[name="variation_gallery_images"]');
+        if (primary) primary.value = '';
+        if (gallery) gallery.value = '';
+
         form.setAttribute('hx-post', form.dataset.addUrl);
         htmx.process(form);
 
@@ -507,6 +518,8 @@
     function openVariationModalForEdit(btn) {
         const form = document.getElementById('variation-form');
         if (!form || !btn) return;
+
+        form.reset();   // clear any stale file inputs + text fields from prior sessions
 
         form.querySelector('[name="color"]').value = btn.dataset.color || '';
         form.querySelector('[name="size"]').value = btn.dataset.size || '';
@@ -535,9 +548,19 @@
         if (typeof window.toggleProductKindFields === 'function') window.toggleProductKindFields();
     }
 
+    function clearVariationFormFileInputs() {
+        const form = document.getElementById('variation-form');
+        if (!form) return;
+        const primary = form.querySelector('[name="images"]');
+        const gallery = form.querySelector('[name="variation_gallery_images"]');
+        if (primary) primary.value = '';
+        if (gallery) gallery.value = '';
+    }
+
     function handleVariationAddResponse(evt) {
         const xhr = evt.detail.xhr;
         if (xhr.status === 200) {
+            clearVariationFormFileInputs();
             document.getElementById('variation-modal').close();
         } else {
             try {
@@ -636,6 +659,5 @@
 </script>
 
 {% include 'artisans/dashboard/partials/_help_modal.html' %}
-{% include 'includes/crop_modal.html' %}
 <!-- ADD: crop modal is always present -->
 {% include 'includes/crop_modal.html' %}
