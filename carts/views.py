@@ -1,4 +1,4 @@
-# carts.views.py
+# carts/views.py
 from django.shortcuts import render, redirect, get_object_or_404
 from store.models import ProductVariation
 from .models import Cart, CartItem, ShippingCharge, CheckoutInfo, ProformaInvoice
@@ -545,7 +545,33 @@ def add_to_cart_htmx(request):
         
     payload_response_stream = right_panel_html + left_gallery_html + header_list_html + updated_header_summary
     # + oob_count_span + oob_total_b + oob_summary_count
-    return HttpResponse(payload_response_stream)
+    response = HttpResponse(payload_response_stream)
+
+    # ── Backlog 57: "Added to Cart" feedback trigger ──
+    # cart.get_cart_total() returns a comma-formatted string
+    # (e.g. "1,280.00"). Sanitize before Decimal conversion —
+    # calculate_foreign_amount does not do it internally.
+    cart_grand_total_for_toast = cart.get_cart_total()
+    clean_total_for_toast = re.sub(
+        r'[^\d.]', '', str(cart_grand_total_for_toast)
+    )
+    toast_foreign_symbol, toast_foreign_amount = calculate_foreign_amount(
+        request, clean_total_for_toast
+    )
+    response['HX-Trigger'] = json.dumps({
+        "cartItemAdded": {
+            "product_name": single_product.product_name,
+            "sku": product_var.get_sku(),
+            "quantity": quantity_added,
+            "image_url": safe_image_url(product_var.images) if product_var.images else "",
+            "item_count": cart.get_items_count(),
+            "subtotal": str(cart_grand_total_for_toast),
+            "subtotal_foreign": str(toast_foreign_amount).replace(",", ""),
+            "currency_symbol": toast_foreign_symbol,
+        }
+    })
+
+    return response
 
 
 def get_cart_item_info(request):

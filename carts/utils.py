@@ -359,49 +359,57 @@ def recalculate_cart_totals(cart):
 
 
 def update_header_cart_summary(request, cart):
-    oob_updates = []
-    new_cart_total_count, formatted_new_cart_grand_total = recalculate_cart_totals(cart)
-    item_str = "Items" if new_cart_total_count > 1 else "Item"
- 
-    header_num_icon_html = f'''
-        <span id="cart_count_icon" hx-swap-oob="true" 
-            class="badge badge-sm indicator-item badge-primary cart-update-pop">
-            { new_cart_total_count }
-        </span>
-    '''
- 
-    header_qty_html = f'<span id="cart_count" hx-swap-oob="true" class="font-mono font-bold text-base-content">{ new_cart_total_count } {item_str}</span>'
-    header_total_html = f'<span id="cart_sub_total" hx-swap-oob="true" class="font-mono text-primary text-sm xs:text-base">CNY ¥ { formatted_new_cart_grand_total }</span>'
-    oob_updates = []
     new_cart_total_count, formatted_new_cart_grand_total = recalculate_cart_totals(cart)
     item_str = "Items" if new_cart_total_count > 1 else "Item"
 
-    header_num_icon_html = f'''
-        <span id="cart_count_icon" hx-swap-oob="true" 
-              class="badge badge-sm indicator-item badge-primary cart-update-pop">
-            { new_cart_total_count }
-        </span>
-    '''
+    # Backlog 57: mirror header.html's zero-state render exactly. At
+    # count 0 the badge must be invisible (bg-transparent) so removing
+    # the last item looks identical to a fresh page load. Above 0, use
+    # badge-primary. The cart-update-pop animation class is kept in
+    # both branches so the badge still pulses on the transition.
+    icon_badge_class = (
+        "badge badge-sm indicator-item badge-primary cart-update-pop"
+        if new_cart_total_count > 0
+        else "badge badge-sm indicator-item bg-transparent text-transparent cart-update-pop"
+    )
+    header_num_icon_html = (
+        f'<span id="cart_count_icon" hx-swap-oob="true" '
+        f'class="{icon_badge_class}">{new_cart_total_count}</span>'
+    )
+    header_qty_html = (
+        f'<span id="cart_count" hx-swap-oob="true" '
+        f'class="font-mono font-bold text-base-content">'
+        f'{new_cart_total_count} {item_str}</span>'
+    )
+    header_total_html = (
+        f'<span id="cart_sub_total" hx-swap-oob="true" '
+        f'class="font-mono text-primary text-sm xs:text-base">'
+        f'CNY ¥ {formatted_new_cart_grand_total}</span>'
+    )
 
-    header_qty_html = f'<span id="cart_count" hx-swap-oob="true" class="font-mono font-bold text-base-content">{ new_cart_total_count } {item_str}</span>'
-    header_total_html = f'<span id="cart_sub_total" hx-swap-oob="true" class="font-mono text-primary text-sm xs:text-base">CNY ¥ { formatted_new_cart_grand_total }</span>'
-
-     # -4: emit the foreign twin OOB alongside the CNY figure.
     is_integer, foreign_currency_code = get_currency_format(request)
-        
-    # Sanitize the string: remove currency symbols, spaces, and commas
     clean_cny_str = re.sub(r'[^\d.]', '', str(formatted_new_cart_grand_total))
     foreign_currency_symbol, formatted_foreign = calculate_foreign_amount(request, clean_cny_str)
-    
-    if foreign_currency_code == "CNY":
-        # Keep the span in the DOM but hide it. If we return "", HTMX throws
-        # an oobErrorNoTarget and aborts the rest of the swap payload.
-        header_total_foreign_html = f'<span id="cart_sub_total_foreign" hx-swap-oob="true" class="font-mono text-[10px] text-base-content/50 block mt-0.5 hidden">≈ { foreign_currency_symbol } { formatted_foreign }</span>'
-    else:
-        header_total_foreign_html = f'<span id="cart_sub_total_foreign" hx-swap-oob="true" class="font-mono text-[10px] text-base-content/50 block mt-0.5">≈ { foreign_currency_symbol } { formatted_foreign }</span>'
 
-    oob_updates.extend([header_num_icon_html, header_qty_html, header_total_html, header_total_foreign_html])
-    return "".join(filter(None, oob_updates))
+    if foreign_currency_code == "CNY":
+        header_total_foreign_html = (
+            f'<span id="cart_sub_total_foreign" hx-swap-oob="true" '
+            f'class="font-mono text-[10px] text-base-content/50 block mt-0.5 hidden">'
+            f'≈ {foreign_currency_symbol} {formatted_foreign}</span>'
+        )
+    else:
+        header_total_foreign_html = (
+            f'<span id="cart_sub_total_foreign" hx-swap-oob="true" '
+            f'class="font-mono text-[10px] text-base-content/50 block mt-0.5">'
+            f'≈ {foreign_currency_symbol} {formatted_foreign}</span>'
+        )
+
+    return "".join([
+        header_num_icon_html,
+        header_qty_html,
+        header_total_html,
+        header_total_foreign_html,
+    ])
 
 
 def calculate_foreign_amount(request, cny_amount):

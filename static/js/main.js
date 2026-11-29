@@ -523,7 +523,6 @@ document.addEventListener("htmx:afterSwap", function(evt) {
 
     if (product_purchase_panel_exists || product_images_exist) {
         if (evt.detail.target.id === "product-purchase-panel" || evt.detail.target.id === "product_images") {
-            console.log('product images!!!!!')
             setupProductGalleryBindings();
         }
     }
@@ -1282,6 +1281,7 @@ document.addEventListener("errorMssg", function(evt) {
         }
     });
 });
+
 document.addEventListener("infoMssg", function(evt) {
     Swal.fire({
         title: evt.detail.title,
@@ -1292,6 +1292,7 @@ document.addEventListener("infoMssg", function(evt) {
         confirmButtonText: 'OK',
     });
 });
+
 document.addEventListener("successMssg", function(evt) {
     Swal.fire({
         title: evt.detail.title,
@@ -1302,6 +1303,7 @@ document.addEventListener("successMssg", function(evt) {
         timer: 5000
     });
 });
+
 document.body.addEventListener('orderProductVaultUploadSuccess', function() {
     document.dispatchEvent(new CustomEvent("successMssg", {
         detail: {
@@ -1311,6 +1313,118 @@ document.body.addEventListener('orderProductVaultUploadSuccess', function() {
         }
     }));
 });
+// ── Backlog 57: "Added to Cart" toast ──
+// Non-blocking DaisyUI toast driven by the `cartItemAdded` HX-Trigger.
+// Fires on every successful add_to_cart_htmx POST. If the portal is
+// missing (cached older page, or header not rendered), silently skip
+// — the OOB badge update still communicates success.
+//
+// Auto-dismiss: 4s visible + 500ms fade. The "View Cart" link stays
+// clickable the whole time. Multiple adds stack vertically; older
+// toasts are not displaced, they just time out individually.
+document.body.addEventListener('cartItemAdded', function(evt) {
+    const p = evt.detail || {};
+    const portal = document.getElementById('cart-toast-portal');
+    if (!portal) return;
+
+    const toast = document.createElement('div');
+    toast.className = [
+        'pointer-events-auto',
+        'flex items-center gap-3',
+        'bg-base-100 border border-base-200 shadow-lg rounded-2xl',
+        'p-3 pr-3.5 max-w-sm min-w-[20rem]',
+        'transition-opacity duration-500',
+    ].join(' ');
+
+    toast.style.opacity = '1';
+    // Use the same keyframe the badge uses, so the entrance feels
+    // consistent with the existing cart-update-pop motion.
+    toast.style.animation = 'pop 0.3s ease-out';
+
+    const img = p.image_url
+        ? `<img src="${p.image_url}" alt="" class="w-11 h-11 object-cover rounded-lg border border-base-200 flex-shrink-0">`
+        : `<div class="w-11 h-11 bg-base-200 rounded-lg flex items-center justify-center flex-shrink-0">
+             <i class="fa-solid fa-image text-base-content/40"></i>
+           </div>`;
+
+    const name = (p.product_name || '').replace(/</g, '&lt;');
+    const sku = (p.sku || '').replace(/</g, '&lt;');
+    const qty = Number(p.quantity || 1);
+
+    toast.innerHTML = `
+      ${img}
+      <div class="min-w-0 flex-1">
+        <p class="text-[11px] font-bold text-success tracking-wide leading-tight">
+          Added to Cart｜已加入購物車
+        </p>
+        <p class="text-xs font-semibold text-base-content/80 truncate mt-0.5">
+          ${name}
+        </p>
+        <p class="text-[10px] font-mono text-base-content/50 truncate">
+          ${sku} &middot; × ${qty}
+        </p>
+      </div>
+      <a href="/carts/cart/"
+         class="btn btn-xs btn-primary rounded-lg font-sans tracking-wide flex-shrink-0">
+        View Cart
+      </a>
+    `;
+
+    portal.appendChild(toast);
+
+    setTimeout(() => {
+        toast.style.opacity = '0';
+        setTimeout(() => toast.remove(), 500);
+    }, 4000);
+});
+
+// ── Backlog 57: in-button "✓ Added" flash ──
+// The Add-to-Cart button lives inside #product-purchase-panel, which
+// HTMX swaps outerHTML on every add. So the button element the user
+// clicked is destroyed and replaced. We re-query the fresh button on
+// the next animation frame, then flash its label for 1.5s.
+//
+// Scope: only POSTs to add_to_cart_htmx. Variation selectors also
+// hx-post but must NOT flash the Add button — the variation swap
+// happens before the user adds anything.
+//
+// dataset.flashing guards against double-fire if two add requests
+// resolve within the same 1.5s window.
+function _flashAddToCartButton(btn) {
+    console.log('Added')
+    if (!btn || btn.dataset.flashing === '1') return;
+    btn.dataset.flashing = '1';
+    const original = btn.innerHTML;
+    btn.innerHTML = '<i class="fa-solid fa-check"></i> Added｜已加入';
+    btn.classList.add('btn-success');
+    btn.classList.remove('btn-primary');
+    setTimeout(() => {
+        btn.innerHTML = original;
+        btn.classList.remove('btn-success');
+        btn.classList.add('btn-primary');
+        delete btn.dataset.flashing;
+    }, 1500);
+}
+
+document.body.addEventListener('htmx:afterRequest', function(evt) {
+    const detail = evt.detail || {};
+    if (!detail.successful) return;
+
+    // HTMX exposes the requested path on requestConfig.path.
+    // Match on the endpoint fragment instead of the fired element,
+    // because the fired button is destroyed by the outerHTML swap
+    // and cannot be reliably re-queried.
+    const path = (detail.requestConfig && detail.requestConfig.path) || '';
+    if (!path.includes('htmx/add-to-cart')) return;
+
+    requestAnimationFrame(function() {
+        const freshBtn = document.querySelector(
+            '#product-purchase-panel button[hx-post*="htmx/add-to-cart"]'
+        );
+        _flashAddToCartButton(freshBtn);
+    });
+});
+
 document.body.addEventListener('showDapDisclaimer', (evt) => {
     Swal.fire({
         icon: 'info',
@@ -1334,6 +1448,7 @@ document.body.addEventListener('showDapDisclaimer', (evt) => {
         }
     });
 });
+
 document.body.addEventListener('showDdpDisclaimer', (evt) => {
     Swal.fire({
         icon: 'success',

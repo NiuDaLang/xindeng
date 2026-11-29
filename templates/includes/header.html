@@ -464,6 +464,14 @@
     </dialog>
 </div>
 
+<!-- 🌟 Backlog 57: cart-add toast portal. Populated by main.js on
+     the `cartItemAdded` HX-Trigger. Kept outside the cart dropdown
+     so it does not interfere with the peer-checked dropdown
+     mechanics. pointer-events-none on the container so it never
+     blocks clicks on the page beneath; each toast opts back in. -->
+<div id="cart-toast-portal"
+     class="toast toast-top toast-end z-[9999] mt-20 mr-6 sm:mr-8 gap-2 pointer-events-none"></div>
+
 <script>
     document.querySelectorAll('.dropdown-content a').forEach(link => {
         link.addEventListener('click', () => {
