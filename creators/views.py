@@ -3212,3 +3212,17 @@ def escalate_frontline_thread(request):
     # failure.
     logger.warning(f"Escalate view called with no valid ID. POST data: {request.POST.dict()}")
     return HttpResponse("Missing thread_id or customer_id", status=400)
+
+
+@artisan_required
+def dashboard_faq(request):
+    """常見問題（靜態頁面，無資料表）。HTMX 只交換面板內容。"""
+    context = artisan_dashboard_context(request)
+    context.update({
+        'active_section': 'faq',
+        'page_title': 'FAQ｜常見問題',
+    })
+
+    if request.headers.get('HX-Request'):
+        return render(request, 'artisans/dashboard/partials/_faq_panel.html', context)
+    return render(request, 'artisans/dashboard/faq.html', context)

@@ -47,6 +47,8 @@ urlpatterns = [
 
     path('dashboard/settlements/', views.dashboard_settlements, name='a_dashboard_settlements'),
 
+    path('dashboard/faq/', views.dashboard_faq, name='a_dashboard_faq'),
+
     # Public
     path('', views.artisan_landing, name='artisan_landing'),
     path('profiles/', views.artisan_list, name='artisan_list'),

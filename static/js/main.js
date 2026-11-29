@@ -2652,31 +2652,6 @@ window.addEventListener('pageshow', function(event) {
  * Artisan Dashboard
  */
 
-// ============================================
-// ARTISAN DASHBOARD SIDEBAR HIGHLIGHTING
-// ============================================
-function updateArtisanSidebarActive(clickedLink) {
-    // Only operate if we're in the artisan dashboard context
-    const artisanSidebar = clickedLink.closest('aside');
-    if (!artisanSidebar) return;
-
-    // Remove active state from all sidebar links
-    artisanSidebar.querySelectorAll('nav a').forEach(a => {
-        a.classList.remove('bg-base-200', 'text-primary', 'font-semibold');
-    });
-
-    // Apply active state to the clicked one
-    clickedLink.classList.add('bg-base-200', 'text-primary', 'font-semibold');
-}
-
-// Attach to any artisan sidebar link click
-document.addEventListener('click', (e) => {
-    const sidebarLink = e.target.closest('aside a[hx-get]');
-    if (sidebarLink && sidebarLink.closest('aside')?.querySelector('nav')) {
-        updateArtisanSidebarActive(sidebarLink);
-    }
-});
-
 // ── CKEditor orphan cleanup after HTMX swaps ──
 // CKEditor 5 sometimes leaves behind a "body wrapper" div appended to <body>
 // when its host element is removed during an HTMX swap. These accumulate and
@@ -2720,7 +2695,6 @@ document.addEventListener('htmx:afterSwap', function (evt) {
 });
 
 
-
 window.confirmSweetAlertDelete = confirmSweetAlertDelete;
 window.daysBetween = daysBetween;
 window.datePicker = datePicker;
@@ -2754,8 +2728,6 @@ window.triggerOrderCancellation = triggerOrderCancellation;
 
 window.updateActiveLink = updateActiveLink;
 window.updateNotificationEnvelope = updateNotificationEnvelope;
-
-window.updateArtisanSidebarActive = updateArtisanSidebarActive;
 
 window.confirmEscalateThread = confirmEscalateThread;
 window.confirmEscalateCustomer = confirmEscalateCustomer;

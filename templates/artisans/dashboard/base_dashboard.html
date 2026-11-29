@@ -117,6 +117,15 @@
                 <i class="fa-solid fa-right-left text-[9px]"></i>
                 <span>Switch to Buyer｜切換買家</span>
             </a>
+            <a hx-get="{% url 'a_dashboard_faq' %}"
+               hx-target="#dashboard-main"
+               hx-push-url="true"
+               data-artisan-nav="faq"
+               class="flex items-center gap-2 text-[11px] transition-colors cursor-pointer
+                    {% if active_section == 'faq' %}text-primary font-semibold{% else %}text-base-content/50 hover:text-primary{% endif %}">
+                <i class="fa-regular fa-circle-question text-[9px]"></i>
+                <span>FAQ｜常見問題</span>
+            </a>
         </div>
     </aside>
 
@@ -153,8 +162,56 @@
                     {% endif %}
                 </a>
             </li>
+            <li><a hx-get="{% url 'a_dashboard_faq' %}" hx-target="#dashboard-main" hx-push-url="true" onclick="document.getElementById('mobile-nav').close()">FAQ｜常見問題</a></li>
         </ul>
     </div>
     <form method="dialog" class="modal-backdrop"><button>close</button></form>
 </dialog>
+<script>
+(function () {
+    const NAV = '#artisan-sidebar-nav a[hx-get]';
+    const FAQ = 'a[data-artisan-nav="faq"]';
+    const NAV_ACTIVE = ['bg-base-200', 'text-primary', 'font-semibold'];
+    console.log('NAV: ', NAV)
+    function clearAll() {
+        // Clear all nav entries.
+        document.querySelectorAll(NAV).forEach(a => a.classList.remove(...NAV_ACTIVE));
+        // Clear the FAQ (which lives in the bottom-actions block, not
+        // the <nav> — so it isn't covered by the selector above).
+        const faq = document.querySelector(FAQ);
+        if (faq) {
+            faq.classList.remove('text-primary', 'font-semibold', 'bg-base-200');
+            faq.classList.add('text-base-content/50');
+        }
+    }
+
+    function activate(link) {
+        clearAll();
+        if (link.matches(FAQ)) {
+            // Remove the dim class so the highlight reads cleanly
+            // (clearAll just added it).
+            link.classList.remove('text-base-content/50');
+            link.classList.add('text-primary', 'font-semibold');
+        } else {
+            link.classList.add(...NAV_ACTIVE);
+        }
+    }
+
+    // Click handler (HTMX swaps + full page loads).
+    document.addEventListener('click', function (e) {
+        const link = e.target.closest(NAV + ', ' + FAQ);
+        if (link) activate(link);
+    });
+
+    // Browser back/forward — hx-push-url fires historyRestore.
+    document.addEventListener('htmx:historyRestore', function () {
+        const path = location.pathname;
+        const links = [...document.querySelectorAll(NAV + ', ' + FAQ)];
+        const match = links.find(a =>
+            new URL(a.getAttribute('hx-get'), location.origin).pathname === path
+        );
+        if (match) activate(match);
+    });
+})();
+</script>
 {% endblock %}

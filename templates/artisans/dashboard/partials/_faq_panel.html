@@ -1,0 +1,120 @@
+<!-- templates/artisans/dashboard/partials/_faq_panel.html -->
+<div class="mb-8">
+    <h1 class="font-serif text-2xl tracking-wide">FAQ｜常見問題</h1>
+    <p class="text-sm text-base-content/50 mt-1">
+        上架與平台使用指引。填寫表格時，亦可點擊各欄位標題旁的「<i class="fa-regular fa-circle-question"></i>」查看單一欄位說明。
+    </p>
+</div>
+
+<div class="space-y-3">
+
+    <!-- Q1 -->
+    <div class="collapse collapse-arrow bg-white border border-base-200/60 rounded-2xl">
+        <input type="checkbox" />
+        <div class="collapse-title font-serif text-base">
+            Q1：如何上架作品並開始銷售？
+        </div>
+        <div class="collapse-content text-sm leading-relaxed space-y-4">
+
+            <div>
+                <p class="font-semibold mb-1">一、「作品（Product）」與「款式（ProductVariation / SKU）」的分別</p>
+                <ul class="list-disc list-inside space-y-1 opacity-90">
+                    <li><strong>作品</strong>是檔案夾：作品名稱、簡介、詳情、分類、主視覺、相簿等共通資料。</li>
+                    <li><strong>款式</strong>才是實際賣出的單位：售價、原價、庫存、重量、款式圖片都在款式上設定。買家購買的是「款式」。</li>
+                    <li>一件作品可以有多個款式——例如同一幅畫的不同尺寸或裝裱方式，各自定價、各自庫存。</li>
+                    <li>填寫表格時有任何欄位不確定，點擊該欄位標題旁的「<i class="fa-regular fa-circle-question"></i>」圖示即會彈出說明。</li>
+                </ul>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">二、上架流程</p>
+                <ol class="list-decimal list-inside space-y-1 opacity-90">
+                    <li>Products｜作品 → 點「New Product」，填寫基本資料後按「下一步」，系統會先建立<strong>草稿（Draft）</strong>。草稿可隨時修改、不會出現在店鋪。</li>
+                    <li>進入編輯頁後，按「Add Variation」新增款式。顏色／尺寸／款式可從下拉選單挑選，找不到時可在下方輸入新值（新值需經平台審核後才會變成正式選項）。</li>
+                    <li>按「提交審核｜Submit for Review」。系統會自動檢查三件事：
+                        <ul class="list-disc list-inside ml-4 space-y-1">
+                            <li>已上傳作品主視覺圖；</li>
+                            <li>至少有一個<strong>「已上架且有庫存（數量大於 0）」</strong>的款式；</li>
+                            <li>即時電子產品：每個款式都已上傳電子檔案（檔案會一併送審）。</li>
+                        </ul>
+                    </li>
+                    <li>管理員審核通過後，作品自動發佈（Published）；未通過會附上原因，修改後可重新提交。待審期間可隨時「撤回」。</li>
+                </ol>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">三、即時電子產品的庫存</p>
+                <ul class="list-disc list-inside space-y-1 opacity-90">
+                    <li>「隨選即發（Instant）」產品的庫存由系統鎖定為 <strong>1</strong>，不可修改：每張訂單只會寄到一個電郵地址供買家領取，因此每張訂單限購一件。</li>
+                    <li>新增款式時庫存欄位會自動顯示 1 並鎖定（欄位下方有提示文字），無需手動設定。</li>
+                </ul>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">四、推薦標籤（Recommendation Metadata）是什麼？</p>
+                <ul class="list-disc list-inside space-y-1 opacity-90">
+                    <li>這三個標籤（色彩能量／性別共振／血型共鳴）<strong>只供平台推薦系統使用</strong>，用來把作品配對給更可能喜歡它的訪客，不影響站內搜尋結果。</li>
+                    <li>選擇與作品最貼近的選項即可；完全沒有想法就保持預設（未指定／通用），不會有負面影響。</li>
+                </ul>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">五、善用「作品詳情」（Full Description）</p>
+                <ul class="list-disc list-inside space-y-1 opacity-90">
+                    <li>此欄位使用富文字編輯器，可排版、插入圖片與連結。</li>
+                    <li>建議寫上創作理念、尺寸、材質、保養方式、出處證明等——詳盡而用心的作品頁最能打動海外買家。</li>
+                </ul>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">六、重量（Weight）應該怎麼填？</p>
+                <ul class="list-disc list-inside space-y-1 opacity-90">
+                    <li>勾選「含運費」：請填<strong>完整包裝</strong>後的重量（作品＋所有包材），因運費已含在售價中，平台以此估算成本。</li>
+                    <li>未勾選「含運費」：填<strong>內包裝</strong>重量（作品＋基本保護，如塑料膜、氣泡袋），不含即將交予快遞公司的外箱。</li>
+                    <li>實物商品若不包郵，重量為必填（系統會提示），否則無法計算運費。</li>
+                </ul>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">七、各種圖片的分工</p>
+                <ul class="list-disc list-inside space-y-1 opacity-90">
+                    <li><strong>主視覺（Featured Image）</strong>：作品列表、搜尋結果、社群分享時顯示的第一張圖——最重要，建議 4:3、主體清晰。</li>
+                    <li><strong>作品相簿（Gallery Images，1–5 張）</strong>：商品頁的圖片輪播。建議組合：整體照、細節照、比例參照（如手部或室內陳設）。</li>
+                    <li><strong>款式圖片（Variation Image）</strong>：買家選擇該款式時看到的代表圖，必填。</li>
+                    <li><strong>款式相簿（Variation Gallery）</strong>：該款式的多角度／細節圖。此功能即將在後台開放，敬請期待。</li>
+                </ul>
+            </div>
+
+            <div>
+                <p class="font-semibold mb-1">八、審核流程一覽</p>
+                <p class="opacity-90">
+                    草稿 Draft → 提交後進入<strong>待審核 Pending</strong>（可撤回）→ 通過為<strong>已發佈 Published</strong>／未通過為<strong>未通過 Rejected</strong>（附原因，修改後可重新提交）。已發佈作品可申請下架（Unpublished），下架後也可隨時重新上架。
+                    電子產品的檔案同樣需要通過審核，才會正式交付給買家。
+                </p>
+            </div>
+
+        </div>
+    </div>
+
+    <!-- Q2 佔位（日後依序補上） -->
+    <div class="collapse collapse-arrow bg-white border border-base-200/60 rounded-2xl">
+        <input type="checkbox" />
+        <div class="collapse-title font-serif text-base">
+            Q2：（待補——例如：訂單出貨與物流單號怎麼填？）
+        </div>
+        <div class="collapse-content text-sm leading-relaxed">
+            <p class="opacity-70">內容編寫中。</p>
+        </div>
+    </div>
+
+    <div class="collapse collapse-arrow bg-white border border-base-200/60 rounded-2xl">
+        <input type="checkbox" />
+        <div class="collapse-title font-serif text-base">
+            Q3：（待補——例如：結算與付款何時到帳？）
+        </div>
+        <div class="collapse-content text-sm leading-relaxed">
+            <p class="opacity-70">內容編寫中。</p>
+        </div>
+    </div>
+
+</div>
