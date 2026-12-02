@@ -24,7 +24,12 @@ from django.db.models import F, Sum, Q
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
 from decimal import Decimal, ROUND_HALF_UP
-from orders.utils import get_current_rate, line_participates_in_platform_perk
+from orders.utils import (
+    get_current_rate,
+    line_participates_in_platform_perk,
+    compute_perk_discount_base,
+    compute_perk_min_spend_figure,
+)
 from django.utils import timezone
 import time
 from datetime import timedelta
@@ -259,7 +264,7 @@ def handle_perk_status(request, status, cart, code, perk, formatted_min_spend, o
         case "REQUIRES_AUTHENTICATION":
             return htmx_invalid_offer_response(request, "Member Exclusive｜會員專屬限定", "This offer code is only available for registered members.<br>此優惠碼僅限註冊會員使用，請先登入或註冊以套用優惠。")
 
-        case "VALID" if Decimal(str(cart.get_cart_total_ex_voucher()).replace(",", "")) < Decimal(str(perk.safe_min_spending).replace(",", "")):
+        case "VALID" if compute_perk_min_spend_figure(cart, perk) < Decimal(str(perk.safe_min_spending).replace(",", "")):
             return htmx_invalid_offer_response(request, "Minimum Spend (Excl. Voucher Items) Not Met\n未達最低消費金額(現金禮券除外)", f"Sorry, this offer requires a minimum spending of CNY { formatted_min_spend }. Please add more items to your cart to qualify.<br>很抱歉，此優惠需消費滿 { formatted_min_spend } 元方可使用。請再多選購一些商品以符合資格。")
         
         case "OUT_OF_STOCK":
@@ -281,8 +286,7 @@ def handle_perk_status(request, status, cart, code, perk, formatted_min_spend, o
         # 1. 🔒 HARDEN CALCULATIONS: Explicitly cast parameters to Decimals to clear floating point drift
             discount_type = perk.discount_type
             discount_rate_or_amount = Decimal(str(perk.discount_value).replace(",", ""))
-            cart_base_total = Decimal(str(cart.get_cart_total_ex_voucher()).replace(",", ""))
-            
+            cart_base_total = compute_perk_discount_base(cart, perk)
             if discount_type == 'percentage':
                 discount_amount = cart_base_total * discount_rate_or_amount / Decimal('100')
             elif discount_type == 'fixed_amount':
@@ -1308,7 +1312,7 @@ def update_offer(request, cart):
             "Authentication Required｜請先登入會員", 
             "This promo code is only available for registered members.<br>此優惠碼僅限註冊會員使用，請先登入或註冊以套用優惠。"
         )
-    elif status == "VALID" and Decimal(str(cart.get_cart_total_ex_voucher()).replace(",", "")) < Decimal(str(perk.safe_min_spending).replace(",", "")):
+    elif status == "VALID" and compute_perk_min_spend_figure(cart, perk) < Decimal(str(perk.safe_min_spending).replace(",", "")):
         offer_input_html, update_offer_error_trigger_data = htmx_invalid_offer_update_response(request, "Minimum Spend Not Met\n未達最低消費金額", f"Sorry, this offer requires a minimum spending of CNY { formatted_min_spend }.<br>很抱歉，此優惠需消費滿 { formatted_min_spend } 元方可使用。請再多選購一些商品以符合資格。")
     elif status == "OUT_OF_STOCK":
         offer_input_html, update_offer_error_trigger_data = htmx_invalid_offer_update_response(request, "Limit Reached\n優惠名額已滿", "All available offers have been claimed.<br>此優惠名額已滿，感謝您的支持。")
@@ -1325,7 +1329,7 @@ def update_offer(request, cart):
     elif status == "VALID":
         discount_type = perk.discount_type
         discount_rate_or_amount = Decimal(str(perk.discount_value).replace(",", ""))
-        cart_base_total = Decimal(str(cart.get_cart_total_ex_voucher()).replace(",", ""))
+        cart_base_total = compute_perk_discount_base(cart, perk)
         
         if discount_type == 'percentage':
             discount_amount = cart_base_total * discount_rate_or_amount / Decimal('100')

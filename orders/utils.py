@@ -2,7 +2,8 @@
 from django.core.cache import cache
 from accounts.data import DEFAULT_EXCHANGE_RATE_VS_CNY, INTERNAL_CURRENCY_ADJUSTMENT, CURRENCY_SYMBOL, INTEGER_CURRENCIES
 from core.policies import DOWNLOAD_TOKEN_INSTANT_HOURS
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
 from .models import Order, OrderProduct
 from carts.models import ProformaInvoice
 import io
@@ -927,10 +928,10 @@ def evaluate_checkout_offer_eligibility(request, cart):
             return False, "Eligibility Error | 條件不符", "You are no longer eligible for this offer.<br>您不符合此優惠之使用條件。"
 
     # 4. Enforce strict Minimum Spend Threshold check (Excluding Voucher Items)
-    cart_base_total = Decimal(str(cart.get_cart_total_ex_voucher()).replace(",", ""))
+    min_spend_figure = compute_perk_min_spend_figure(cart, perk)
     perk_min_spending = Decimal(str(perk.safe_min_spending).replace(",", ""))
     
-    if cart_base_total < perk_min_spending:
+    if min_spend_figure < perk_min_spending:
         request.session["offer_applied"] = {"offer_code": "", "discount_amount": "0.00", "discount_amount_foreign": "0.00"}
         request.session.modified = True
         return False, "Minimum Spend Not Met | 未達最低消費金額", f"This offer requires a minimum spend of CNY {perk.safe_min_spending:.2f} (excluding voucher items).<br>此優惠需消費滿 {perk.safe_min_spending:.2f} 元方可使用。"
@@ -1260,6 +1261,46 @@ def line_participates_in_platform_perk(line, perk):
             return False
         return True
     return False
+
+
+def compute_perk_discount_base(cart, perk):
+    """
+    The Decimal that the perk's percentage discount is applied to.
+
+    Per P-9d Semantics A: ALWAYS the participating-lines subtotal,
+    regardless of perk.min_spend_basis. CART_TOTAL relaxes the min-
+    spend GATE only (see compute_perk_min_spend_figure), never the
+    discount application. This closes the leak: a cart of ¥100
+    participating + ¥1900 non-participating at 20% yields ¥20 off,
+    not ¥400.
+    """
+    from carts.models import CartItem
+    participating = [
+        cl for cl in CartItem.objects.filter(cart=cart, is_active=True)
+        if line_participates_in_platform_perk(cl, perk)
+    ]
+    return sum((cl.get_subtotal() for cl in participating), Decimal('0.00'))
+
+
+def compute_perk_min_spend_figure(cart, perk):
+    """
+    The Decimal that perk.min_spending_requirement is compared against.
+
+    PARTICIPATING_LINES: identical to compute_perk_discount_base().
+    CART_TOTAL:          full cart subtotal (ex-voucher), because an
+                         'on ALL' campaign lets spend on non-eligible
+                         lines help clear the threshold. The discount
+                         itself is still bounded by the participating
+                         subtotal (Semantics A).
+    """
+    from carts.models import CartItem
+    if perk.min_spend_basis == Perk.MinSpendBasis.CART_TOTAL:
+        return Decimal(str(cart.get_cart_total_ex_voucher()).replace(",", ""))
+    participating = [
+        cl for cl in CartItem.objects.filter(cart=cart, is_active=True)
+        if line_participates_in_platform_perk(cl, perk)
+    ]
+    return sum((cl.get_subtotal() for cl in participating), Decimal('0.00'))
 
 
 def allocate_platform_perk(order, perk):
