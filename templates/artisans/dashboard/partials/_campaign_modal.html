@@ -91,61 +91,7 @@ what checkout will apply.
                     </p>
                 </div>
 
-                {# Exclusion state #}
-                {% if r.exclusion == 'on_sale' %}
-                <span class="badge badge-xs badge-warning tooltip tooltip-left"
-                      data-tip="On artisan sale — excluded (Semantics A)">
-                    特價中
-                </span>
-                {% elif r.exclusion == 'zero_commission' %}
-                <span class="badge badge-xs badge-ghost tooltip tooltip-left"
-                    data-tip="Zero commission — platform earns nothing, so campaign doesn't apply">
-                    ⚠ 佣金為零 (Zero Commission)
-                </span>
-
-                {# NONE / ENFORCED — read-only #}
-                {% elif perk.enrolment_mode == 'NONE' %}
-                <span class="badge badge-xs badge-info tooltip tooltip-left" data-tip="No action required. This campaign applies automatically at checkout.｜無需操作，結帳時自動套用。">
-                    Automatic｜自動套用
-                </span>
-
-                {% elif perk.enrolment_mode == 'ENFORCED' %}
-                <span class="badge badge-xs badge-info">Enforced｜強制參與</span>
-
-                {# OPT_IN_BY_ARTISAN — the actionable state #}
-                {% elif r.enrolled %}
-                <span class="badge badge-xs badge-success">Enrolled｜已參加</span>
-                
-                {# 🚨 UI LOCKOUT GUARD: Only lock if the campaign has ACTUALLY started #}
-                {% if perk.valid_from and perk.valid_from <= now %}
-                <span class="badge badge-xs badge-ghost tooltip tooltip-left" 
-                      data-tip="Campaign has started. Contact admin to unenrol.">
-                    Locked｜已鎖定
-                </span>
-                {% else %}
-                <form hx-post="{% url 'a_dashboard_variation_unenrol_campaign' product.id r.variation.id r.enrolment.id %}"
-                      hx-target="#campaign-modal-content"
-                      hx-swap="innerHTML">
-                    {% csrf_token %}
-                    <button type="submit"
-                            class="btn btn-xs btn-ghost text-error rounded-lg px-2">
-                        Leave｜退出
-                    </button>
-                </form>
-                {% endif %}
-                {% else %}
-                {# Not enrolled yet #}
-                <form hx-post="{% url 'a_dashboard_variation_enrol_campaign' product.id r.variation.id perk.id %}"
-                      hx-target="#campaign-modal-content"
-                      hx-swap="innerHTML">
-                    {% csrf_token %}
-                    <button type="submit"
-                            class="btn btn-xs btn-primary rounded-lg px-3"
-                            {% if row.enrolment_deadline_passed or perk.valid_from <= now %}disabled{% endif %}>
-                        Opt in｜加入
-                    </button>
-                </form>
-                {% endif %}
+                {% include 'artisans/dashboard/partials/_campaign_badge.html' with mode="campaign_modal" perk=perk r=r row=row product=product now=now %}
 
             </div>
             {% endfor %}

@@ -22,10 +22,11 @@ from reviews.views import check_user_has_purchased_product
 from django.views.decorators.cache import never_cache
 from django.contrib.auth import get_user_model
 
-from .utils import get_available_services, calculate_shipping_cost, \
+from .utils import get_available_services, calculate_shipping_cost,\
 htmx_invalid_offer_response, handle_perk_status, htmx_invalid_voucher_response, calculate_foreign_amount, \
 get_grand_total_before_voucher, update_applied_voucher, update_total_payable, get_currency_format, broadcast_cart_change, \
-get_or_lock_checkout_rate, get_cash_voucher_balance, update_costs_oobs, get_cart_totals, update_header_cart_summary, get_cart_summary_oob
+get_or_lock_checkout_rate, get_cash_voucher_balance, update_costs_oobs, get_cart_totals, update_header_cart_summary,\
+get_cart_summary_oob, annotate_cart_line_participation
 
 from accounts.models import Perk, CustomerVoucher, UserPerk, UserProfile
 from .forms import ProformaInvoiceForm
@@ -621,7 +622,19 @@ def cart(request):
     # CASE A: DELIBERATE FRESH LANDING (Forward navigation)
     # ─────────────────────────────────────────────────────────────
     if not is_history_navigation:
-        print("🧹 Fresh cart landing detected. Initializing pristine baseline parameters.")
+        # Fresh landing. We reset some caches but preserve the user's
+        # applied offer and voucher — those are intents, not caches.
+        #   * shipping_data — RESET. It is a computed quote, stale on any
+        #     fresh landing (cart contents or rates may have changed).
+        #     cart.html's "calculate shipping first" gate depends on the
+        #     value being absent so the JS state machine fires correctly.
+        #   * offer_applied — PRESERVE if present. A coupon the user typed
+        #     and applied is a committed decision; losing it on reload was
+        #     a latent bug (masked because apply_offer runs over HTMX
+        #     without a navigation). Next basket mutation re-validates it.
+        #   * applied_voucher — PRESERVE if present. Same reasoning; the
+        #     amount is re-clamped by update_applied_voucher on any basket
+        #     mutation.
         request.session["shipping_data"] = {
             "method": "DEFAULT",
             "region": "digital",
@@ -629,9 +642,18 @@ def cart(request):
             "shipping_cost": "0.00",
             "shipping_cost_foreign": "0" if is_integer else "0.00"
         }
-        request.session["offer_applied"] = {"offer_code": "", "discount_amount": "0.00", "discount_amount_foreign": "0" if is_integer else "0.00"}
-        request.session["applied_voucher"] = {"applied_voucher_amount": "0.00", "applied_voucher_amount_foreign": "0" if is_integer else "0.00"}
-        request.session["has_physical_items"] = False 
+        if not request.session.get("offer_applied"):
+            request.session["offer_applied"] = {
+                "offer_code": "",
+                "discount_amount": "0.00",
+                "discount_amount_foreign": "0" if is_integer else "0.00",
+            }
+        if not request.session.get("applied_voucher"):
+            request.session["applied_voucher"] = {
+                "applied_voucher_amount": "0.00",
+                "applied_voucher_amount_foreign": "0" if is_integer else "0.00",
+            }
+        request.session["has_physical_items"] = False
         request.session.modified = True
 
     # ─────────────────────────────────────────────────────────────
@@ -739,6 +761,17 @@ def cart(request):
     e_products_total, e_products_total_foreign, voucher_products_total, voucher_products_total_foreign, \
     foreign_currency_symbol, cart_items_quantity = get_cart_totals(request, cart)
 
+    # ── Commit 1b: cart-line participation badges ──
+    # Reads the live offer from session. When no offer is applied, perk
+    # is None and annotate_cart_line_participation returns {} — the badge
+    # include's {% if participation %} guard then renders nothing.
+    _active_offer_session = request.session.get("offer_applied", {}) or {}
+    _active_offer_code = (_active_offer_session.get("offer_code") or "").strip().upper()
+    _active_offer_perk = (
+        Perk.objects.filter(code=_active_offer_code, is_active=True).first()
+        if _active_offer_code else None
+    )
+
     context = {
         "physical_products_total": physical_products_total,
         "e_products_total": e_products_total,
@@ -790,6 +823,9 @@ def cart(request):
         "bread_crumb_1_url": "/",
         "bread_crumb_2_url": "/store/products/all",
         "bread_crumb_3_url": "/carts/cart",
+        # NEW (Commit 1b):
+        "cart_line_participation": annotate_cart_line_participation(cart_items, _active_offer_perk),
+        "cart_line_perk_code": _active_offer_code or "",
     }
 
     # Extract the custom notification context parameters
@@ -1396,10 +1432,21 @@ def add_wish_to_cart(request, wish_id):
         'product_variation__product__is_voucher',  
         'product_variation__product__product_name' 
     )
+    _active_offer_session = request.session.get("offer_applied", {}) or {}
+    _active_offer_code = (_active_offer_session.get("offer_code") or "").strip().upper()
+    _active_offer_perk = (
+        Perk.objects.filter(code=_active_offer_code, is_active=True).first()
+        if _active_offer_code else None
+    )
     cart_row_context = {
         "cart_items": updated_cart_items,
         "cart_items_quantity": cart_items_quantity,
         "cart_total": cart_total,
+        # NEW (Commit 1b): cart-line badges — same context the full-page
+        # cart view supplies. Omitting this in any HTMX path would silently
+        # drop the badge on the first cart mutation (gotcha 116).
+        "cart_line_participation": annotate_cart_line_participation(updated_cart_items, _active_offer_perk),
+        "cart_line_perk_code": _active_offer_code or "",
     }
     main_cart_html = render_to_string("store/partials/cart_item_row.html", cart_row_context, request=request)
     final_oob_fragments.append(f'<div id="cart_item_list_container" hx-swap-oob="true" class="w-full">{main_cart_html}</div>')
@@ -1588,10 +1635,21 @@ def delete_cart_item(request, item_id):
     cart_total = cart.get_cart_total()
 
     # 3. Re-render Content Card Rows List Out-of-Band
+    _active_offer_session = request.session.get("offer_applied", {}) or {}
+    _active_offer_code = (_active_offer_session.get("offer_code") or "").strip().upper()
+    _active_offer_perk = (
+        Perk.objects.filter(code=_active_offer_code, is_active=True).first()
+        if _active_offer_code else None
+    )
     cart_row_context = {
         "cart_items": updated_cart_items,
         "cart_items_quantity": cart_items_quantity,
         "cart_total": cart_total,
+        # NEW (Commit 1b): cart-line badges — same context the full-page
+        # cart view supplies. Omitting this in any HTMX path would silently
+        # drop the badge on the first cart mutation (gotcha 116).
+        "cart_line_participation": annotate_cart_line_participation(updated_cart_items, _active_offer_perk),
+        "cart_line_perk_code": _active_offer_code or "",
     }
 
     main_cart_html = render_to_string("store/partials/cart_item_row.html", cart_row_context, request=request)
@@ -1744,10 +1802,21 @@ def add_to_wishlist(request, item_id):
 
     # 0. PRIMARY TARGET INLINE SWAP
     # updated_cart_items = CartItem.objects.filter(cart=cart, is_active=True)
+    _active_offer_session = request.session.get("offer_applied", {}) or {}
+    _active_offer_code = (_active_offer_session.get("offer_code") or "").strip().upper()
+    _active_offer_perk = (
+        Perk.objects.filter(code=_active_offer_code, is_active=True).first()
+        if _active_offer_code else None
+    )
     cart_row_context = {
         "cart_items": updated_cart_items,
         "cart_items_quantity": cart_items_quantity,
         "cart_total": cart_total,
+        # NEW (Commit 1b): cart-line badges — same context the full-page
+        # cart view supplies. Omitting this in any HTMX path would silently
+        # drop the badge on the first cart mutation (gotcha 116).
+        "cart_line_participation": annotate_cart_line_participation(updated_cart_items, _active_offer_perk),
+        "cart_line_perk_code": _active_offer_code or "",
     }
     main_cart_html = render_to_string("store/partials/cart_item_row.html", cart_row_context, request=request)
     final_oob_fragments.append(f'<div id="cart_item_list_container" hx-swap-oob="true" class="w-full">{main_cart_html}</div>')

@@ -24,7 +24,7 @@ from django.db.models import F, Sum, Q
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
 from decimal import Decimal, ROUND_HALF_UP
-from orders.utils import get_current_rate
+from orders.utils import get_current_rate, line_participates_in_platform_perk
 from django.utils import timezone
 import time
 from datetime import timedelta
@@ -337,6 +337,89 @@ def handle_perk_status(request, status, cart, code, perk, formatted_min_spend, o
             
         case _:
             return htmx_invalid_offer_response(request, "Invalid", "Error status matching case pattern.")
+
+
+def _participation_exclusion_reason_en(line, perk):
+    """
+    Human-readable reason for the first failing gate of
+    line_participates_in_platform_perk.
+
+    Mirrors that function's gate order exactly. If a gate is added or
+    reordered in the predicate, it must be added or reordered here too,
+    or the cart badge tooltip will disagree with the badge's own
+    participates/not-eligible decision.
+
+    Returns a short English string (the template wraps it into a
+    bilingual badge title). Returns "Not eligible" as a defensive
+    fallback so the title= attribute is never blank.
+    """
+    variation = line.product_variation
+    if variation is None:
+        return "Item no longer available"
+
+    if (variation.platform_commission_pct or Decimal('0.00')) <= Decimal('0.00'):
+        return "Zero commission — platform earns nothing on this SKU"
+
+    if variation.original_price and variation.price < variation.original_price:
+        return "On artisan sale — excluded from platform campaigns (Semantics A)"
+
+    if perk.enrolment_mode == Perk.EnrolmentMode.OPT_IN_BY_ARTISAN:
+        # We already know line_participates returned False, so we only
+        # need to distinguish "no enrolment row" from "enrolled but
+        # after deadline" — those are the only two OPT_IN failure modes.
+        from store.models import VariationCampaignEnrolment
+        enrolment = (
+            VariationCampaignEnrolment.objects
+            .filter(variation=variation, perk=perk)
+            .first()
+        )
+        if enrolment is None:
+            return "Not enrolled in this campaign"
+        if perk.enrolment_deadline and enrolment.enrolled_at > perk.enrolment_deadline:
+            return "Enrolment came after the campaign's enrolment deadline"
+
+    return "Not eligible"
+
+
+def annotate_cart_line_participation(cart_items, perk):
+    """
+    Per-line participation dict for the cart-line badge (Backlog 61,
+    Commit 1b).
+
+    Returns {CartItem.pk: {"participates": bool,
+                           "exclusion_reason_en": str | None}}.
+
+    Returns {} immediately when perk is None. That is the "no offer
+    applied" case — the badge include's {% if participation %} guard
+    renders nothing, no empty span, no whitespace.
+
+    Single source of truth: this helper and the apply_offer pre-check
+    both delegate to line_participates_in_platform_perk, so a line
+    cannot be "participating" on the cart page and "not participating"
+    at apply time. The tooltip reason (via
+    _participation_exclusion_reason_en) mirrors the same gate order.
+
+    Per-call cost: one extra VariationCampaignEnrolment lookup per line,
+    but ONLY when the perk's enrolment_mode is OPT_IN_BY_ARTISAN and
+    the line is not already excluded by commission or artisan sale. At
+    cart sizes this is negligible; do not "optimize" it into a bulk
+    prefetch without a benchmark, and do not collapse the two helpers —
+    the reason string and the predicate must stay separate functions
+    so tests can assert they agree.
+    """
+    if perk is None:
+        return {}
+    result = {}
+    for line in cart_items:
+        participates = line_participates_in_platform_perk(line, perk)
+        result[line.pk] = {
+            "participates": participates,
+            "exclusion_reason_en": (
+                None if participates
+                else _participation_exclusion_reason_en(line, perk)
+            ),
+        }
+    return result
 
 
 def htmx_invalid_voucher_response(request, voucher_balance, title, text, icon="error"):

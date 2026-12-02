@@ -1,5 +1,6 @@
 <!-- templates/store/partials/cart_item_row.html -->
 {% load humanize %}
+{% load cart_extras %}
 {% if cart_items %}
 {% load static %}
 <div class="list bg-base-200 rounded-box shadow-md md:mb-20 pt-5 font-sans">
@@ -117,12 +118,14 @@
                                 </button>
                             </div>
                         </form>
-
-                        <!-- COHESIVE PRICING BLOCK -->
+                                                <!-- COHESIVE PRICING BLOCK -->
                         <div class="flex flex-col text-right min-[481px]:text-left font-sans justify-center min-w-0 pr-1">
                             <span id="subtotal_{{item.id}}" class="font-mono text-xs sm:text-sm font-extrabold text-base-content leading-tight">
                                 ¥&nbsp;{{item.subtotal|floatformat:2|intcomma}}
                             </span>
+                            {# Commit 1b: campaign participation badge. Single owner via _campaign_badge.html (gotcha 116). #}
+                            {% include 'artisans/dashboard/partials/_campaign_badge.html' with mode="cart_line" participation=cart_line_participation|lookup:item.pk perk_code=cart_line_perk_code %}
+
                             <div class="unit_price text-base-content/40 font-mono text-[10px] sm:text-xs mt-0.5 leading-none flex flex-wrap items-center gap-1 min-[481px]:justify-start justify-end">
                                 <span class="opacity-60">Unit｜單價: </span>¥&nbsp;{{item.product_variation.price|floatformat:2|intcomma}}
                                 {% if item.product_variation.original_price and item.product_variation.original_price > item.product_variation.price %}

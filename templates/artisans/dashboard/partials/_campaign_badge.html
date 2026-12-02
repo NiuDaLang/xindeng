@@ -1,0 +1,119 @@
+{% comment %}
+templates/artisans/dashboard/partials/_campaign_badge.html
+
+Single owner of the campaign-badge DOM across all render sites (gotcha 116).
+Two modes:
+
+  mode="campaign_modal"
+      Artisan dashboard campaign modal. Renders the four-state badge
+      for a variation within a campaign:
+        * exclusion == 'on_sale'           -> 特價中
+        * exclusion == 'zero_commission'   -> ⚠ 佣金為零
+        * enrolment_mode == 'NONE'         -> Auto-applies to eligible lines｜自動適用於符合條件商品
+        * enrolment_mode == 'ENFORCED'     -> Enforced｜強制參與
+        * enrolment_mode == 'OPT_IN_BY_ARTISAN' + enrolled     -> Enrolled｜已參加
+        * enrolment_mode == 'OPT_IN_BY_ARTISAN' + not enrolled -> Opt in｜加入
+      The enrol/leave forms remain in the parent template (they need
+      the full campaign row context); this include only emits the badge
+      itself and the enrol/leave button.
+
+      The 'Automatic｜自動套用' string was previously emitted for
+      NONE-mode campaigns and was misread by the artisan as "this
+      variation participates". It now reads
+      'Auto-applies to eligible lines｜自動適用於符合條件商品' to make
+      clear that NONE means "no enrolment required", not "this line is
+      in".
+
+  mode="cart_line"
+      Buyer-facing cart line badge. Requires:
+        * participation.participates == True  -> ✓ {perk_code}
+        * participation.participates == False -> Not eligible for {perk_code}
+          (with a title= attribute naming the first failing gate)
+      When participation is None (no offer applied to session), renders
+      nothing at all — no empty span, no whitespace.
+
+Callers must supply `perk_code` and (for cart_line) `participation`.
+The include does not query the DB; every fact it needs is in the
+context. That keeps the four cart render sites cheap — the annotation
+happens once per request in the view.
+{% endcomment %}
+
+{% if mode == "campaign_modal" %}
+
+    {# ── Exclusion states first: they override everything else ── #}
+    {% if r.exclusion == 'on_sale' %}
+        <span class="badge badge-xs badge-warning tooltip tooltip-left"
+              data-tip="On artisan sale — excluded (Semantics A)">
+            特價中
+        </span>
+
+    {% elif r.exclusion == 'zero_commission' %}
+        <span class="badge badge-xs badge-ghost tooltip tooltip-left"
+              data-tip="Zero commission — platform earns nothing, so campaign doesn't apply">
+            ⚠ 佣金為零 (Zero Commission)
+        </span>
+
+    {# ── NONE / ENFORCED — read-only, no action for the artisan ── #}
+    {% elif perk.enrolment_mode == 'NONE' %}
+        <span class="badge badge-xs badge-info tooltip tooltip-left"
+              data-tip="No enrolment required. This campaign applies to any eligible line at checkout.｜無需報名，結帳時自動適用於符合條件的商品。">
+            Auto-applies to eligible lines｜自動適用於符合條件商品
+        </span>
+
+    {% elif perk.enrolment_mode == 'ENFORCED' %}
+        <span class="badge badge-xs badge-info">Enforced｜強制參與</span>
+
+    {# ── OPT_IN_BY_ARTISAN — the actionable state ── #}
+    {% elif r.enrolled %}
+        <span class="badge badge-xs badge-success">Enrolled｜已參加</span>
+
+        {# UI LOCKOUT GUARD: only lock once the campaign has ACTUALLY started #}
+        {% if perk.valid_from and perk.valid_from <= now %}
+            <span class="badge badge-xs badge-ghost tooltip tooltip-left"
+                  data-tip="Campaign has started. Contact admin to unenrol.">
+                Locked｜已鎖定
+            </span>
+        {% else %}
+            <form hx-post="{% url 'a_dashboard_variation_unenrol_campaign' product.id r.variation.id r.enrolment.id %}"
+                  hx-target="#campaign-modal-content"
+                  hx-swap="innerHTML">
+                {% csrf_token %}
+                <button type="submit"
+                        class="btn btn-xs btn-ghost text-error rounded-lg px-2">
+                    Leave｜退出
+                </button>
+            </form>
+        {% endif %}
+
+    {% else %}
+        {# Not enrolled yet, OPT_IN_BY_ARTISAN — the enrol button #}
+        <form hx-post="{% url 'a_dashboard_variation_enrol_campaign' product.id r.variation.id perk.id %}"
+              hx-target="#campaign-modal-content"
+              hx-swap="innerHTML">
+            {% csrf_token %}
+            <button type="submit"
+                    class="btn btn-xs btn-primary rounded-lg px-3"
+                    {% if row.enrolment_deadline_passed or perk.valid_from <= now %}disabled{% endif %}>
+                Opt in｜加入
+            </button>
+        </form>
+    {% endif %}
+
+{% elif mode == "cart_line" %}
+
+    {% if participation %}
+        {% if participation.participates %}
+            <span class="badge badge-xs badge-success font-mono ml-1"
+                  title="This line participates in {{ perk_code }}.">
+                ✓ {{ perk_code }}
+            </span>
+        {% else %}
+            <span class="badge badge-xs badge-ghost font-mono ml-1 opacity-70"
+                  title="Not eligible for {{ perk_code }}: {{ participation.exclusion_reason_en }}">
+                Not eligible for {{ perk_code }}｜不符合資格
+            </span>
+        {% endif %}
+    {% endif %}
+    {# participation is None -> render nothing at all #}
+
+{% endif %}
