@@ -48,15 +48,15 @@ class AddressAdmin(admin.ModelAdmin):
 
 class PerkAdmin(admin.ModelAdmin):
     # 🌟 converted from tuples to list matrices for scalability
-    list_display = ['code', 'discount_type', 'discount_value', 'is_active', 'enrolment_mode', 'valid_to', 'uses_count']
-    list_filter = ['discount_type', 'is_active', 'enrolment_mode', 'funding_source']
+    list_display = ['code', 'discount_type', 'discount_value', 'min_spend_basis', 'is_active', 'enrolment_mode', 'valid_to', 'uses_count']
+    list_filter = ['discount_type', 'is_active', 'enrolment_mode', 'funding_source', 'min_spend_basis']
     search_fields = ['code', 'description']
     
     readonly_fields = ['created_at', 'updated_at']
     
     fieldsets = [
         ['General Info', {'fields': ['code', 'description', 'featured_image', 'is_active', 'is_member_exclusive']}],
-        ['Discount Settings', {'fields': ['discount_type', 'discount_value', 'min_spending_requirement']}],
+        ['Discount Settings', {'fields': ['discount_type', 'discount_value', 'min_spending_requirement', 'min_spend_basis']}],
         ['Funding Attribution｜折扣承擔', {
             'fields': ['funding_source', 'platform_funding_share_pct'],
             'description': (

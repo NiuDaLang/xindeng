@@ -52,3 +52,15 @@ VOUCHER_LOCK_MINUTES = 15
 # written and released together in the same checkout transaction, but
 # they govern independent tables and must stay independently tunable.
 PERK_LOCK_MINUTES = 15
+
+# Default min-spend basis for a new Perk created via the admin form.
+# The authoritative value is Perk.min_spend_basis on the row — this
+# constant only supplies the initial value when a fresh Perk instance
+# is created without explicitly setting one. Do not read this at
+# runtime for a stored perk; read the field. See P-9a in
+# CONSOLIDATION_HANDOFF_2026-11-30.md.
+#
+# Values mirror Perk.MinSpendBasis: 'PARTICIPATING' or 'CART_TOTAL'.
+# Kept as a plain string rather than importing the model enum to avoid
+# core/policies.py depending on accounts.models.
+PERK_DEFAULT_MIN_SPEND_BASIS = 'PARTICIPATING'

@@ -295,6 +295,38 @@ class Perk(models.Model):
     created_at                  = models.DateTimeField(auto_now_add=True)
     updated_at                  = models.DateTimeField(auto_now=True)
 
+    enrolment_deadline          = models.DateTimeField(
+                                    null=True, blank=True,
+                                    help_text=(
+                                        "Artisans who opt in before this deadline are eligible. "
+                                        "After the deadline, no new opt-ins are accepted for this "
+                                        "campaign. Only meaningful when enrolment_mode=OPT_IN_BY_ARTISAN."
+                                    ),
+                                  )
+
+
+    class MinSpendBasis(models.TextChoices):
+        PARTICIPATING_LINES = 'PARTICIPATING', 'Participating lines only'
+        CART_TOTAL          = 'CART_TOTAL',    'Full cart subtotal (percentage discount only)'
+
+    min_spend_basis = models.CharField(
+        max_length=20,
+        choices=MinSpendBasis.choices,
+        default=MinSpendBasis.PARTICIPATING_LINES,
+        help_text=(
+            "Which aggregate min_spending_requirement is measured against. "
+            "PARTICIPATING_LINES: only lines whose variation passes "
+            "line_participates_in_platform_perk (the discount base is "
+            "always the participating-lines subtotal per P-9d Semantics A, "
+            "regardless of this field). "
+            "CART_TOTAL: the full cart subtotal — a campaign marked 'on ALL' "
+            "that wants spend elsewhere in the cart to count toward the "
+            "threshold. Only permitted for percentage discounts; a "
+            "fixed_amount campaign gated on the full cart total could "
+            "exceed the participating-lines subtotal and over-discount."
+        ),
+    )
+
     def __str__(self):
         return f"code name: {self.code}"
     
@@ -449,6 +481,21 @@ class Perk(models.Model):
             errors['platform_funding_share_pct'] = (
                 "For ARTISAN funding, platform_funding_share_pct must be 0."
             )
+        # Mirror of the P-9b guards in clean(). save() is the last line of
+        # defence for fixtures / data migrations / shell writes that do not
+        # call full_clean(). See clean() for the rationale.
+        if (self.min_spend_basis == self.MinSpendBasis.CART_TOTAL
+                and self.discount_type != 'percentage'):
+            errors['min_spend_basis'] = (
+                "A fixed-amount discount cannot use CART_TOTAL basis: the "
+                "discount could exceed the participating-lines subtotal. "
+                "Use PARTICIPATING_LINES or switch the discount to percentage."
+            )
+        if (self.discount_type == 'fixed_amount'
+                and self.min_spend_basis != self.MinSpendBasis.PARTICIPATING_LINES):
+            errors['min_spend_basis'] = (
+                "Fixed-amount discounts must use PARTICIPATING_LINES basis."
+            )
         if errors:
             raise ValidationError(errors)
         super().save(*args, **kwargs)
@@ -465,6 +512,24 @@ class Perk(models.Model):
                 and self.platform_funding_share_pct != Decimal('0.00')):
             errors['platform_funding_share_pct'] = (
                 "For ARTISAN funding, platform_funding_share_pct must be 0."
+            )
+        # P-9b: CART_TOTAL basis is a percentage-only option. A fixed-
+        # amount discount gated on the full cart subtotal could exceed the
+        # participating-lines subtotal, which is where the discount is
+        # actually applied (Semantics A, P-9d). Enforce the pairing at both
+        # ends so a data migration or a fixture that bypasses the admin
+        # form cannot create the forbidden combination.
+        if (self.min_spend_basis == self.MinSpendBasis.CART_TOTAL
+                and self.discount_type != 'percentage'):
+            errors['min_spend_basis'] = (
+                "A fixed-amount discount cannot use CART_TOTAL basis: the "
+                "discount could exceed the participating-lines subtotal. "
+                "Use PARTICIPATING_LINES or switch the discount to percentage."
+            )
+        if (self.discount_type == 'fixed_amount'
+                and self.min_spend_basis != self.MinSpendBasis.PARTICIPATING_LINES):
+            errors['min_spend_basis'] = (
+                "Fixed-amount discounts must use PARTICIPATING_LINES basis."
             )
         if errors:
             raise ValidationError(errors)
