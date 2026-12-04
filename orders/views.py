@@ -203,6 +203,54 @@ def place_order(request, proforma_invoice_no):
 
                 try:
                     with transaction.atomic():
+                        # Commit 4b-final: offer-drift refusal on place_order.
+                        # Defense in depth for Scenario 8 — even if the user
+                        # bookmarked or reloaded the checkout URL, this view
+                        # refuses if the session's stored discount no longer
+                        # matches the current cart.
+                        _offer_session = request.session.get("offer_applied", {})
+                        _offer_code = (_offer_session.get("offer_code") or "").strip().upper()
+                        if _offer_code and request.user.is_authenticated:
+                            from accounts.models import Perk
+                            from orders.utils import compute_perk_discount_base
+                            _place_perk = Perk.objects.filter(code=_offer_code, is_active=True).first()
+                            if _place_perk:
+                                _cart_for_check = proforma_invoice.cart
+                                _current_base = compute_perk_discount_base(_cart_for_check, _place_perk)
+                                if _place_perk.discount_type == 'percentage':
+                                    _current_expected = (
+                                        _current_base * _place_perk.discount_value / Decimal('100')
+                                    ).quantize(Decimal('0.01'))
+                                elif _place_perk.discount_type == 'fixed_amount':
+                                    _current_expected = min(_place_perk.discount_value, _current_base).quantize(Decimal('0.01'))
+                                else:
+                                    _current_expected = Decimal('0.00')
+                                _session_value = Decimal(
+                                    str(_offer_session.get("discount_amount", "0")).replace(",", "")
+                                )
+                                if abs(_current_expected - _session_value) > Decimal('0.01'):
+                                    request.session.pop("offer_applied", None)
+                                    request.session.modified = True
+                                    if request.headers.get("HX-Request"):
+                                        response = HttpResponse("&nbsp;", status=200)
+                                        response["HX-Reswap"] = "none"
+                                        response["HX-Trigger"] = json.dumps({
+                                            "errorMssg": {
+                                                "title": "Cart Changed｜購物車已變更",
+                                                "text": (
+                                                    "Your cart has changed since this offer was applied. "
+                                                    "Please reapply the offer to continue.<br>"
+                                                    "自套用此優惠後購物車內容已變更，請重新套用優惠碼。"
+                                                ),
+                                                "redirect_url": "/carts/cart/",
+                                            }
+                                        })
+                                        return response
+                                    messages.warning(
+                                        request,
+                                        "Cart changed since offer applied. Please reapply.｜自套用優惠後購物車內容已變更，請重新套用優惠碼。",
+                                    )
+                                    return redirect("cart")
                         invoice = ProformaInvoice.objects.select_for_update().get(pk=proforma_invoice.pk)
                         if invoice.is_ordered:
                             return redirect(f"/orders/order_complete/?order_number={proforma_invoice_no}&method=bank")
@@ -233,7 +281,10 @@ def place_order(request, proforma_invoice_no):
                         if offer_code and request.user.is_authenticated:
                             try:
                                 # This will raise a ValidationError if coupon checks fail
-                                mark_off_perk_at_checkout(request.user, offer_code)
+                                mark_off_perk_at_checkout(
+                                    request.user, offer_code,
+                                    session_key=request.session.session_key or "",
+                                )
                             except ValidationError as perk_err:
                                 # Intercept and pass cleanly to your front-end SWAL handler
                                 response = HttpResponse("&nbsp;", content_type="text/html", status=200)
@@ -743,7 +794,10 @@ def complete_zero_due_voucher_order(request):
             offer_session = request.session.get("offer_applied", {})
             offer_code = offer_session.get("offer_code")
             if offer_code:
-                mark_off_perk_at_checkout(request.user, offer_code)
+                mark_off_perk_at_checkout(
+                    request.user, offer_code,
+                    session_key=request.session.session_key or "",
+                )
 
             # 4. Safely get or create the order on the fly (Matching PayPal layout defaults)
             order, order_created = Order.objects.select_for_update().get_or_create(

@@ -11,6 +11,8 @@ from django.contrib.auth.decorators import login_required
 from accounts.data import DESTINATIONS_GLOBAL, DESTINATIONS_GREATER_CHINA, DESTINATIONS_MAINLAND_CHINA, CURRENCIES, CURRENCY_SYMBOL
 from core.currency import foreign_symbol
 from core.policies import RATE_LOCK_HOURS, VOUCHER_LOCK_MINUTES, PERK_LOCK_MINUTES
+from django.db import IntegrityError, transaction
+from datetime import timedelta as _td
 
 import json
 import re
@@ -26,9 +28,9 @@ from .utils import get_available_services, calculate_shipping_cost,\
 htmx_invalid_offer_response, handle_perk_status, htmx_invalid_voucher_response, calculate_foreign_amount, \
 get_grand_total_before_voucher, update_applied_voucher, update_total_payable, get_currency_format, broadcast_cart_change, \
 get_or_lock_checkout_rate, get_cash_voucher_balance, update_costs_oobs, get_cart_totals, update_header_cart_summary,\
-get_cart_summary_oob, annotate_cart_line_participation
+get_cart_summary_oob, annotate_cart_line_participation, _unlock_vouchers_for_session, _lock_vouchers_for_session
 
-from accounts.models import Perk, CustomerVoucher, UserPerk, UserProfile
+from accounts.models import Perk, CustomerVoucher, UserPerk, UserProfile, PerkUsage
 from .forms import ProformaInvoiceForm
 from django.contrib import messages
 from decimal import Decimal
@@ -38,7 +40,6 @@ from django.template.loader import render_to_string
 from django.contrib.humanize.templatetags.humanize import intcomma
 from django.template.defaultfilters import floatformat
 from accounts.evaluators import PerkEvaluator
-from django.db import transaction
 from django.db.models import F, Sum
 # from .tax import calculate_free_port_tax, calculate_australia_tax, calculate_new_zealand_tax,calculate_singapore_tax,calculate_malaysia_tax,calculate_korea_tax,calculate_japan_tax, calculate_taiwan_tax
 from core.image_utils import safe_image_url
@@ -771,6 +772,18 @@ def cart(request):
         Perk.objects.filter(code=_active_offer_code, is_active=True).first()
         if _active_offer_code else None
     )
+    _active_offer_discount = _active_offer_session.get("discount_amount", "0.00")
+    _active_offer_discount_foreign = _active_offer_session.get("discount_amount_foreign", "0.00")
+
+    # Commit 4b-final: active voucher badge context. If a voucher is
+    # applied in session, the template should render voucher_active.html
+    # instead of voucher_input.html. Without this, the voucher badge
+    # disappears on cart reload even though the summary still shows the
+    # applied amount — the same class of bug as the offer badge.
+    _active_voucher_session = request.session.get("applied_voucher", {}) or {}
+    _active_voucher_amount = Decimal(
+        str(_active_voucher_session.get("applied_voucher_amount", "0")).replace(",", "")
+    )
 
     context = {
         "physical_products_total": physical_products_total,
@@ -826,6 +839,13 @@ def cart(request):
         # NEW (Commit 1b):
         "cart_line_participation": annotate_cart_line_participation(cart_items, _active_offer_perk),
         "cart_line_perk_code": _active_offer_code or "",
+        # Commit 4b-final: active offer + voucher badge state
+        "offer_code_active": _active_offer_code or "",
+        "offer_discount_amount_active": _active_offer_discount,
+        "offer_discount_amount_foreign_active": _active_offer_discount_foreign,
+        "voucher_amount_active": (
+            _active_voucher_amount if _active_voucher_amount > 0 else None
+        ),
     }
 
     # Extract the custom notification context parameters
@@ -1060,11 +1080,27 @@ def apply_offer(request):
         return htmx_invalid_offer_response(request, "Invalid Code｜該無效優惠碼不存在。", "")
 
     # 3. Execute full lifecycle condition validation pass
-    status = PerkEvaluator.get_eligibility_status(user, perk_target)
-    print("status: ", status)
+    status = PerkEvaluator.get_eligibility_status(
+        user, perk_target, session_key=request.session.session_key or "",
+    )
 
+    # Non-VALID statuses must go through handle_perk_status so each
+    # status gets its specific bilingual message. The old generic
+    # "Ineligible: {status}" string masked the required-auth,
+    # out-of-stock, already-used, birthday-window, and new
+    # RESERVED_BY_OTHER / GENDER_CHANGE_LOCKOUT distinctions.
+    #
+    # The min-spend gate stays in handle_perk_status's VALID case —
+    # we deliberately do NOT re-check it here, because the "no items
+    # participate" pre-check below should only run for a *semantically
+    # valid* status; otherwise its message would mask a more
+    # actionable "expired" or "already used".
     if status != "VALID":
-        return htmx_invalid_offer_response(request, f"Ineligible: {status}｜條件不符，無法套用。", "")
+        is_integer, _ = get_currency_format(request)
+        formatted_min_spend = intcomma(f"{perk_target.safe_min_spending:.2f}")
+        return handle_perk_status(
+            request, status, cart, code, perk_target, formatted_min_spend,
+        )
 
     # Pre-check: does any line participate? Only meaningful once the perk
     # itself is valid — otherwise the "no participating items" message would
@@ -1093,6 +1129,51 @@ def apply_offer(request):
         "is_personal_member_code": user_perk is not None
     }
     request.session.modified = True
+
+    # Commit 4b: create the PerkUsage reservation for global codes.
+    # Personal codes (user_perk is not None) use UserPerk's own
+    # is_locked / locked_at / locked_by_session — that path is
+    # unchanged. Global codes have no per-user row, so we create one
+    # here and let the evaluator refuse concurrent sessions via
+    # RESERVED_BY_OTHER.
+    #
+    # Caller also passes session_key to handle_perk_status? No —
+    # handle_perk_status does not re-run the evaluator. The
+    # reservation check runs in the *next* apply_offer by a different
+    # session (see evaluate() in File 3b), and in
+    # mark_off_perk_at_checkout's second re-evaluation.
+    if user and user.is_authenticated and user_perk is None:
+        session_key = request.session.session_key or ""
+        if session_key:
+            # Release any stale reservation for THIS session first, so
+            # a user re-applying after a TTL expiry does not hit the
+            # partial unique constraint against their own old row.
+            PerkUsage.objects.filter(
+                user=user, perk=perk_target,
+                consumed_at__isnull=True, cancelled_at__isnull=True,
+                expires_at__lte=timezone.now(),
+            ).update(cancelled_at=timezone.now())
+            try:
+                PerkUsage.objects.create(
+                    user=user,
+                    perk=perk_target,
+                    session_key=session_key,
+                    expires_at=timezone.now() + _td(minutes=PERK_LOCK_MINUTES),
+                )
+            except IntegrityError:
+                # Another session holds an active reservation for
+                # this (user, perk). Refuse with a distinct message
+                # rather than the generic apply_offer failure.
+                request.session.pop("offer_applied", None)
+                request.session.modified = True
+                return htmx_invalid_offer_response(
+                    request,
+                    "Another checkout is using this offer｜此優惠正在其他結帳視窗中使用",
+                    "This offer code is already applied in another checkout window "
+                    "for your account. Close that tab, or wait a few minutes for the "
+                    "hold to expire.<br>"
+                    "此優惠碼已在您的其他結帳視窗中使用。請關閉其他視窗，或等待幾分鐘後重試。",
+                )
 
     # 3. Polymorphic Lookup Pipeline Track
     # First Track: Look up personal membership coupon mapping assignments safely
@@ -1126,7 +1207,15 @@ def reset_offer(request):
         if "offer_applied" in request.session:
             del request.session["offer_applied"]
             request.session.modified = True
-            
+
+        # In reset_offer, after popping offer_applied from session:
+        if request.user.is_authenticated:
+            PerkUsage.objects.filter(
+                user=request.user,
+                consumed_at__isnull=True, cancelled_at__isnull=True,
+                session_key=request.session.session_key or "",
+            ).update(cancelled_at=timezone.now())
+
         # 2. Fetch current cart
         try:
             cart = Cart.objects.get(user=user) if user.is_authenticated else Cart.objects.get(cart_id=_cart_id(request))
@@ -1145,8 +1234,8 @@ def reset_offer(request):
         amount_string = "0" if is_integer else "0.00"
         
         pricing_oob = f'''
-            <span id="summary-discount" hx-swap-oob="true">¥ 0.00</span>
-            <span id="discount_amount_foreign" hx-swap-oob="true">{ foreign_currency_symbol } {amount_string}</span>
+            <span id="summary-discount" hx-swap-oob="true">¥ (0.00)</span>
+            <span id="discount_amount_foreign" hx-swap-oob="true">{ foreign_currency_symbol } ({amount_string})</span>
         '''
 
         # 6. Gather trailing layout updates (Ensuring they return strings)
@@ -1173,34 +1262,81 @@ def reset_offer(request):
 
 def apply_voucher(request):
     user = request.user
-    cart = Cart.objects.get(user=user)
-    # voucher_balance = CustomerVoucher.objects.filter(
-    #         owner=request.user, 
-    #         is_used=False
-    #     ).aggregate(total=Sum('balance'))['total'] or Decimal('0.00')
+    if not user.is_authenticated:
+        return htmx_invalid_voucher_response(
+            request, Decimal('0.00'),
+            "Login Required｜請先登入",
+            "Please log in to use voucher balance.<br>請先登入後使用現金券。",
+        )
 
+    cart = Cart.objects.get(user=user)
     voucher_balance = get_cash_voucher_balance(request)
 
     try:
         user_input = Decimal(str(request.POST.get('voucher_amount', '0')).replace(",", ""))
     except (ValueError, TypeError):
-        return htmx_invalid_voucher_response(request, voucher_balance, "Input Error\n輸入錯誤", f"Please enter a valid number.<br>請輸入有效的數字。")
+        return htmx_invalid_voucher_response(request, voucher_balance, "Input Error\n輸入錯誤", "Please enter a valid number.<br>請輸入有效的數字。")
 
     if user_input <= 0:
-        return htmx_invalid_voucher_response(request, voucher_balance, "Input Error\n輸入錯誤", f"Amount must be greater than zero.<br>輸入金額必須大於0。")
+        return htmx_invalid_voucher_response(request, voucher_balance, "Input Error\n輸入錯誤", "Amount must be greater than zero.<br>輸入金額必須大於0。")
 
-    grand_total, grand_total_foreign = get_grand_total_before_voucher(request, cart) 
+    grand_total, grand_total_foreign = get_grand_total_before_voucher(request, cart)
 
-    # Validity Check - amount > total payable:
     limit = min(voucher_balance, grand_total)
     formatted_limit = intcomma(f"{limit:.2f}")
     if user_input > limit:
         return htmx_invalid_voucher_response(request, str(voucher_balance), "Input Error\n輸入錯誤", f"You can only apply up to CNY {formatted_limit} to this order.<br>最高抵扣金额为 CNY {formatted_limit}。")
 
+    # ── Lock CustomerVoucher rows for the session ──
+    # Option A (from the walkthrough 2026-12-04): lock at apply time,
+    # FIFO by created_date, matching the checkout view's locking logic.
+    # The lock makes the balance reflect committed funds immediately
+    # (get_cash_voucher_detailed_balance excludes rows locked by OTHER
+    # sessions — the caller's own locked rows still count, so the
+    # balance for THIS session is unchanged; but the balance the
+    # UI renders is total_wallet_funds, which excludes nothing on
+    # account of the caller. The lock's *purpose* is:
+    #   (a) If another session of the same user tries to apply voucher,
+    #       they see the *effective* balance as reduced (their
+    #       get_cash_voucher_detailed_balance excludes locked rows
+    #       from OTHER sessions).
+    #   (b) On reload, the lock state is preserved in the DB, so the
+    #       badge and balance and summary can all be reconciled from
+    #       DB + session without divergence.
+    # The amount of the lock equals user_input.
+    session_key = request.session.session_key or ""
+    if not session_key:
+        return htmx_invalid_voucher_response(
+            request, voucher_balance,
+            "Session Error｜連線錯誤",
+            "Your session has not been initialised. Please refresh the page and try again.<br>您的連線尚未建立，請重新整理頁面後再試。",
+        )
+
+    with transaction.atomic():
+        # Release any prior locks held by this session before acquiring fresh ones.
+        _unlock_vouchers_for_session(user, session_key)
+        locked_rows, total_locked = _lock_vouchers_for_session(
+            user, session_key, user_input,
+        )
+
+    # If we could not lock the full amount (race — another session consumed rows),
+    # tell the user. This is extremely rare because the balance was checked above.
+    if total_locked < user_input - Decimal('0.01'):
+        _unlock_vouchers_for_session(user, session_key)
+        return htmx_invalid_voucher_response(
+            request, voucher_balance,
+            "Voucher Balance Engaged｜現金券已被佔用",
+            "Part of your voucher balance is locked in another checkout window. "
+            "Please complete that session or wait a few minutes.<br>"
+            "您套用的部分現金券金額正於另一個視窗結帳中。請於該視窗完成交易，或等待幾分鐘後再試。",
+        )
+
+    # Session tracks the *requested* amount, not total_locked. If lock was
+    # partial (rare race, refused above), we would not reach here.
     formatted_voucher_applied = intcomma(f"{user_input:.2f}")
-    reamining_balance = max(voucher_balance - user_input, 0)
-    formatted_cash_voucher_balance = intcomma(f"{reamining_balance:.2f}")
-        
+    remaining_balance = max(voucher_balance - user_input, 0)
+    formatted_cash_voucher_balance = intcomma(f"{remaining_balance:.2f}")
+
     context = {'voucher_applied': user_input}
     voucher_wrapper_oob = render_to_string('store/partials/voucher_active.html', context, request=request)
 
@@ -1218,19 +1354,26 @@ def apply_voucher(request):
     }
     request.session.modified = True
 
-    # update total payable
     updated_summary_total_oob_string, amount, amount_foreign = update_total_payable(request, cart)
-
     final_payload = voucher_wrapper_oob + oob_html_1 + oob_html_2 + updated_summary_total_oob_string
-
     broadcast_cart_change(request)
     return HttpResponse(final_payload)
 
 
 def reset_voucher(request):
+    session_key = request.session.session_key or ""
+
     if "applied_voucher" in request.session:
         del request.session["applied_voucher"]
         request.session.modified = True
+
+    # Commit 4b-final: release the CustomerVoucher row locks this session
+    # is holding. Without this, "Reset" would leave the DB locked for
+    # VOUCHER_LOCK_MINUTES even though the user has visually cleared
+    # the voucher from the cart. See apply_voucher for the lock
+    # acquisition that this mirrors.
+    if request.user.is_authenticated and session_key:
+        _unlock_vouchers_for_session(request.user, session_key)
 
     try:
         cart = Cart.objects.get(user=request.user)
@@ -1253,8 +1396,8 @@ def reset_voucher(request):
         amount_string = "0" if is_integer else "0.00"
 
         oob_html_2 = f''' 
-            <span id="summary_voucher_applied" hx-swap-oob="true">¥ 0.00</span>
-            <span id="summary_voucher_applied_foreign" hx-swap-oob="true">{foreign_currency_symbol} {amount_string}</span>
+            <span id="summary_voucher_applied" hx-swap-oob="true">¥ (0.00)</span>
+            <span id="summary_voucher_applied_foreign" hx-swap-oob="true">{foreign_currency_symbol} ({amount_string})</span>
         '''
 
         updated_summary_total_oob_string, amount, amount_foreign = update_total_payable(request, cart)
@@ -2077,6 +2220,59 @@ def checkout(request):
     offer_data = request.session.get("offer_applied", {})
     voucher_data = request.session.get("applied_voucher", {})
 
+    # ── Commit 4b-final: offer-drift check on GET ──
+    # If the cart has changed since apply_offer computed the discount,
+    # the session value and the current cart base diverge. Refuse entry
+    # to checkout and ask the user to reapply. This closes the Scenario 8
+    # manipulation surface (user applies offer, deletes items, then
+    # checks out with the stale higher discount).
+    #
+    # The check runs on GET and POST. On GET, it is a refusal + redirect.
+    # On POST, it also protects against a direct form submission with a
+    # tampered cart.
+    if offer_data.get("offer_code"):
+        from accounts.models import Perk
+        from orders.utils import compute_perk_discount_base
+        _drift_perk = Perk.objects.filter(
+            code=offer_data["offer_code"].strip().upper(), is_active=True,
+        ).first()
+        if _drift_perk:
+            _current_base = compute_perk_discount_base(cart, _drift_perk)
+            if _drift_perk.discount_type == 'percentage':
+                _current_expected = (
+                    _current_base * _drift_perk.discount_value / Decimal('100')
+                ).quantize(Decimal('0.01'))
+            elif _drift_perk.discount_type == 'fixed_amount':
+                _current_expected = min(_drift_perk.discount_value, _current_base).quantize(Decimal('0.01'))
+            else:
+                _current_expected = Decimal('0.00')
+            _session_value = Decimal(
+                str(offer_data.get("discount_amount", "0")).replace(",", "")
+            )
+            if abs(_current_expected - _session_value) > Decimal('0.01'):
+                request.session.pop("offer_applied", None)
+                request.session.modified = True
+                if request.headers.get("HX-Request"):
+                    response = HttpResponse("&nbsp;", status=200)
+                    response["HX-Reswap"] = "none"
+                    response["HX-Trigger"] = json.dumps({
+                        "errorMssg": {
+                            "title": "Cart Changed｜購物車已變更",
+                            "text": (
+                                "Your cart has changed since this offer was applied. "
+                                "Please reapply the offer to continue.<br>"
+                                "自套用此優惠後購物車內容已變更，請重新套用優惠碼。"
+                            ),
+                            "redirect_url": "/carts/cart/",
+                        }
+                    })
+                    return response
+                messages.warning(
+                    request,
+                    "Cart changed since offer applied. Please reapply.｜自套用優惠後購物車內容已變更，請重新套用優惠碼。",
+                )
+                return redirect("cart")
+
     is_integer, current_currency_code = get_currency_format(request)
     foreign_currency_symbol = CURRENCY_SYMBOL[current_currency_code]
 
@@ -2699,6 +2895,9 @@ def checkout(request):
         "display_mode": display_mode,
         "is_china_order": (country == "CN"),
         "destination_source": checkout_info.destination_source,
+        "offer_code_active": offer_data.get("offer_code", ""),
+        "offer_discount_amount_active": offer_data.get("discount_amount", "0.00"),
+        "offer_discount_amount_foreign_active": offer_data.get("discount_amount_foreign", "0.00"),
     }
     
     _, _, _ = update_total_payable(request, cart)

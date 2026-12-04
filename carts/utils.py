@@ -279,8 +279,26 @@ def handle_perk_status(request, status, cart, code, perk, formatted_min_spend, o
         case "FEMALE_ONLY" :
             return htmx_invalid_offer_response(request, "Ladies only\n女士專屬限定", "This promo code is only available for female members.<br>此優惠碼僅限女性會員使用。")
         
-        case "EXPIRED" | "THIS_BIRTHDAY_PERK_EXPIRED" | "NEW_MEMBER_PERK_EXPIRED":
+        case "EXPIRED" | "THIS_BIRTHDAY_PERK_EXPIRED" | "NEW_MEMBER_PERK_EXPIRED" | "THIS_ANNIVERSARY_PERK_EXPIRED":
             return htmx_invalid_offer_response(request, "Offer Epxired\n優惠已過期", "Sorry, this offer has expired.<br>抱歉！您輸入的優惠碼已過期。")
+
+        case "RESERVED_BY_OTHER":
+            return htmx_invalid_offer_response(
+                request,
+                "Offer in Use｜此優惠正在其他視窗中使用",
+                "This offer is already applied in another checkout window for your "
+                "account. Close that tab, or wait a few minutes for the hold to "
+                "expire.<br>此優惠已在您的其他結帳視窗中使用。請關閉其他視窗，或等待幾分鐘後重試。",
+            )
+
+        case "GENDER_CHANGE_LOCKOUT":
+            return htmx_invalid_offer_response(
+                request,
+                "Profile Locked｜個人檔案已鎖定",
+                "This offer is no longer available because your profile gender "
+                "has been changed too many times. Please contact support.<br>"
+                "由於您的個人檔案性別已被多次更改，此優惠已無法使用，請聯繫客服。",
+            )
 
         case "VALID": 
         # 1. 🔒 HARDEN CALCULATIONS: Explicitly cast parameters to Decimals to clear floating point drift
@@ -598,16 +616,51 @@ def get_cash_voucher_detailed_balance(request):
     fifteen_minutes_ago = timezone.now() - timezone.timedelta(minutes=VOUCHER_LOCK_MINUTES)
 
     # 1. Calculate the raw pool of available vouchers in their wallet
-    available_vouchers = CustomerVoucher.objects.filter(
+    # Two figures computed here, and they serve different purposes:
+    #
+    # total_wallet_funds — total money in the account, regardless of
+    #   locks. This is what "your wallet has ¥X" should mean. Row-level
+    #   lock state is not money leaving the account; it is a soft
+    #   reservation by a session.
+    #
+    # true_available_balance — the portion not currently held by an
+    #   active reservation. Excludes rows locked by ANY session
+    #   (including the caller's own, unless the caller's session is
+    #   doing a live re-apply in the same request — see the note below).
+    #
+    # The commit-4b-final voucher fix requires the caller's own locks
+    # to be excluded from true_available_balance. Otherwise the
+    # remaining-balance badge (computed as voucher_balance -
+    # user_input in apply_voucher) and the true-available figure
+    # diverge: apply ¥50, badge shows ¥800, but get_cash_voucher_balance
+    # still returns ¥850 for the same session.
+    #
+    # Consequence for the re-apply path: apply_voucher calls this
+    # function *before* locking (to check `limit`), so at that moment
+    # the caller's prior locks are still active from an earlier apply.
+    # If we exclude the caller's own locks unconditionally, the
+    # `voucher_balance` returned during a re-apply will be ¥800, not
+    # ¥850 — which is the correct value for "what can I apply next?"
+    # because the ¥50 is already committed. See apply_voucher for the
+    # pre-check that uses voucher_balance as the *new* apply limit.
+    #
+    # TL;DR: exclude ALL active locks from true_available_balance,
+    # including the caller's own. total_wallet_funds is the
+    # unaffected-by-locks figure.
+    all_vouchers = CustomerVoucher.objects.filter(
         owner=request.user,
         is_used=False,
-        balance__gt=0
-    ).filter(
-        Q(is_locked=False) |
-        Q(locked_at__lt=fifteen_minutes_ago) |
-        Q(locked_by_session=current_session_key)
+        balance__gt=0,
     )
-    total_wallet_funds = available_vouchers.aggregate(total=Sum('balance'))['total'] or Decimal('0.00')
+    total_wallet_funds = all_vouchers.aggregate(total=Sum('balance'))['total'] or Decimal('0.00')
+
+    uncommitted_vouchers = all_vouchers.filter(
+        Q(is_locked=False) | Q(locked_at__lt=fifteen_minutes_ago)
+    )
+    true_available_balance = (
+        uncommitted_vouchers.aggregate(total=Sum('balance'))['total']
+        or Decimal('0.00')
+    )
 
     # 2. 🔒 THE DOUBLE-SPEND SHIELD: Look for any unpaid bank transfer holds
     # that are still within their active 72-hour expiration window
@@ -629,7 +682,6 @@ def get_cash_voucher_detailed_balance(request):
     # pending_holds_total is now purely informational — it tells the UI
     # how much of the member's historical wallet value is currently tied
     # up in unconfirmed holds. It is NOT subtracted from the balance.
-    true_available_balance = total_wallet_funds
 
     return {
         "true_available_balance": max(true_available_balance, Decimal('0.00')),
@@ -700,6 +752,114 @@ def update_applied_voucher(request, cart):
     
     else:
         return ""
+
+
+def _lock_vouchers_for_session(user, session_key, amount_to_lock, existing_lock_ttl_minutes=None):
+    """
+    Lock CustomerVoucher rows for the session until `amount_to_lock` is
+    covered (FIFO by created_date). Shared between apply_voucher and
+    checkout so the two paths use exactly the same mechanism.
+
+    Returns (locked_rows, total_locked) where total_locked is the
+    Decimal sum of balances newly locked by this call. If
+    existing_lock_ttl_minutes is passed, rows already locked by this
+    session whose TTL is still fresh are counted toward the target
+    (so a re-apply at checkout does not unlock and re-lock — which
+    would reset the clock). If None, every call is a fresh lock.
+
+    Rows already locked by other sessions within TTL are NOT touched
+    (they are not in the query result).
+
+    Callers must be inside a transaction.atomic() — this issues
+    select_for_update().
+    """
+    from accounts.models import CustomerVoucher
+    from core.policies import VOUCHER_LOCK_MINUTES
+    from django.db.models import Q
+
+    ttl = existing_lock_ttl_minutes if existing_lock_ttl_minutes is not None else VOUCHER_LOCK_MINUTES
+    fifteen_minutes_ago = timezone.now() - timezone.timedelta(minutes=ttl)
+
+    candidates = CustomerVoucher.objects.select_for_update().filter(
+        owner=user,
+        is_used=False,
+        balance__gt=0,
+    ).filter(
+        Q(is_locked=False)
+        | Q(locked_at__lt=fifteen_minutes_ago)
+        | Q(locked_by_session=session_key)
+    ).order_by('created_date')
+
+    locked = []
+    total_locked = Decimal('0.00')
+    remaining = Decimal(str(amount_to_lock))
+    now = timezone.now()
+
+    for voucher in candidates:
+        if remaining <= 0:
+            break
+        # Skip rows this session already locked within TTL — they count
+        # toward the target without resetting the clock.
+        if voucher.is_locked and voucher.locked_by_session == session_key \
+                and voucher.locked_at and voucher.locked_at >= fifteen_minutes_ago:
+            total_locked += voucher.balance
+            remaining -= voucher.balance
+            locked.append(voucher)
+            continue
+        voucher.is_locked = True
+        voucher.locked_at = now
+        voucher.locked_by_session = session_key
+        voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session'])
+        total_locked += voucher.balance
+        remaining -= voucher.balance
+        locked.append(voucher)
+
+    return locked, total_locked
+
+
+def _unlock_vouchers_for_session(user, session_key):
+    """
+    Release every CustomerVoucher row held by this session. Called from
+    reset_voucher and the cart view's Back-navigation self-heal.
+
+    Idempotent: unlocking rows that are not locked is a no-op.
+    """
+    from accounts.models import CustomerVoucher
+
+    CustomerVoucher.objects.filter(
+        owner=user, is_locked=True, locked_by_session=session_key,
+    ).update(is_locked=False, locked_at=None, locked_by_session=None)
+
+
+def refresh_applied_voucher_lock(request, cart):
+    """
+    Re-lock CustomerVoucher rows to match the session's applied_voucher
+    amount. Called from `cart` view after fresh landing (Fix 3-A block)
+    and from `checkout` view before the CheckoutInfo write.
+
+    If the session has no applied voucher, ensures no session-locks
+    remain (idempotent unlock — do not wipe locks held by *other*
+    sessions).
+    """
+    if not request.user.is_authenticated:
+        return
+    session_key = request.session.session_key or ""
+    if not session_key:
+        return
+
+    applied = request.session.get("applied_voucher", {}) or {}
+    amount = Decimal(str(applied.get("applied_voucher_amount", "0")).replace(",", ""))
+
+    if amount <= 0:
+        # No applied voucher — ensure this session is not holding locks.
+        _unlock_vouchers_for_session(request.user, session_key)
+        return
+
+    with transaction.atomic():
+        _lock_vouchers_for_session(
+            request.user, session_key, amount,
+            existing_lock_ttl_minutes=None,  # always fresh on cart-landing refresh
+        )
 
 
 def get_grand_total_before_voucher(request, cart):
@@ -1301,7 +1461,9 @@ def update_offer(request, cart):
         '''
         return clear_pricing_oob + fresh_input_wrapper, fresh_input_wrapper, {"title": "Expired｜已失效", "html": "Sorry, this offer is no longer valid.｜抱歉！此優惠已失效。", "icon": "warning"}
     
-    status = PerkEvaluator.get_eligibility_status(request.user, perk)
+    status = PerkEvaluator.get_eligibility_status(
+        request.user, perk, session_key=request.session.session_key or "",
+    )
     formatted_min_spend = intcomma(f"{perk.safe_min_spending:.2f}")
     offer_input_html = None
     update_offer_error_trigger_data = None
@@ -1322,7 +1484,7 @@ def update_offer(request, cart):
         offer_input_html, update_offer_error_trigger_data = htmx_invalid_offer_update_response(request, "Missing birthday information\n缺少您的生日資訊", "We don’t have your birthday data, so this promo cannot be applied.<br>我們沒有您的生日資料，因此無法套用此優惠。")
     elif status == "FEMALE_ONLY" :
         offer_input_html, update_offer_error_trigger_data = htmx_invalid_offer_update_response(request, "Ladies only\n女士專屬限定", "This promo code is only available for female members.<br>此優惠碼僅限女性會員使用。")
-    elif status == "EXPIRED" or status == "THIS_BIRTHDAY_PERK_EXPIRED" or status == "NEW_MEMBER_PERK_EXPIRED":
+    elif status in ("EXPIRED", "THIS_BIRTHDAY_PERK_EXPIRED", "NEW_MEMBER_PERK_EXPIRED", "THIS_ANNIVERSARY_PERK_EXPIRED"):
         offer_input_html, update_offer_error_trigger_data = htmx_invalid_offer_update_response(request, "Offer Expired\n優惠已過期", "Sorry, this offer has expired.<br>抱歉！您輸入的優惠碼已過期。")
     
     # Successful Validated Path

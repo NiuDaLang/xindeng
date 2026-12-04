@@ -378,6 +378,25 @@
                     </div>
                 </div>
 
+                {% if offer_code_active %}
+                <div class="card bg-base-100 border border-base-200 shadow-sm rounded-2xl p-4 sm:p-5">
+                    <div class="flex items-center justify-between gap-3">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <i class="fa-solid fa-circle-check text-success text-sm shrink-0"></i>
+                            <span class="text-xs text-success/90 font-medium leading-normal break-words">
+                                Code: <strong class="font-bold font-mono bg-success/10 px-1.5 py-0.5 rounded-md text-success">{{ offer_code_active }}</strong> Applied｜適用!
+                            </span>
+                        </div>
+                        <a href="/carts/cart/" class="btn btn-ghost btn-xs text-error/80 hover:text-error shrink-0">
+                            <div class="flex items-center gap-1 text-[10px] font-bold">
+                                <span>✕</span>
+                                <span>Manage<br><span class="text-[9px] font-normal opacity-60">管理</span></span>
+                            </div>
+                        </a>
+                    </div>
+                </div>
+                {% endif %}
+
                 <!-- Summary Breakdown Ledger Card -->
                 <div class="card bg-base-100 border border-base-200 shadow-sm rounded-2xl p-4 sm:p-5">
                     <h4 class="text-xs sm:text-sm font-bold tracking-wide text-base-content/80 uppercase select-none mb-3 border-b border-base-100 pb-2">

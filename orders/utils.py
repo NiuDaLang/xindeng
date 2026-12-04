@@ -910,7 +910,9 @@ def evaluate_checkout_offer_eligibility(request, cart):
         return False, "Invalid Code | 優惠碼失效", "The promo code attached to this session is no longer valid.<br>套用的優惠碼已失效，請重新調整。"
 
     # 3. Evaluate eligibility conditions via the core evaluation module
-    status = PerkEvaluator.get_eligibility_status(user, perk)
+    status = PerkEvaluator.get_eligibility_status(
+        user, perk, session_key=request.session.session_key or "",
+    )
     
     if status != "VALID":
         # Clear out the stale session parameters immediately to prevent checkout lock traps
@@ -922,7 +924,7 @@ def evaluate_checkout_offer_eligibility(request, cart):
             return False, "Limit Reached | 優惠名額已滿", "All available offers have been claimed.<br>此優惠名額已滿，感謝您的支持。"
         elif status == "ALREADY_USED":
             return False, "Already Redeemed | 此優惠碼已使用", "This promo code has already been used.<br>您已使用過此優惠碼。"
-        elif status in ["EXPIRED", "THIS_BIRTHDAY_PERK_EXPIRED", "NEW_MEMBER_PERK_EXPIRED"]:
+        elif status in ["EXPIRED", "THIS_BIRTHDAY_PERK_EXPIRED", "NEW_MEMBER_PERK_EXPIRED", "THIS_ANNIVERSARY_PERK_EXPIRED"]:
             return False, "Offer Expired | 優惠已過期", "Sorry, this offer has expired.<br>抱歉！您套用的優惠碼已過期。"
         else:
             return False, "Eligibility Error | 條件不符", "You are no longer eligible for this offer.<br>您不符合此優惠之使用條件。"
@@ -940,7 +942,7 @@ def evaluate_checkout_offer_eligibility(request, cart):
 
 
 @transaction.atomic
-def mark_off_perk_at_checkout(user, session_code_string):
+def mark_off_perk_at_checkout(user, session_code_string, session_key=None):
     """
     Atomically verifies eligibility one final time, locks the target perk rows, 
     increments usage counters safely, and marks user membership instances as used.
@@ -973,9 +975,25 @@ def mark_off_perk_at_checkout(user, session_code_string):
         raise ValidationError("This offer code is no longer available.｜優惠碼不存在或已失效。")
 
     # 2. Final Second Re-Evaluation Pass
-    status = PerkEvaluator.get_eligibility_status(user, perk)
+    status = PerkEvaluator.get_eligibility_status(
+        user, perk, session_key=session_key or "",
+    )
     if status != "VALID":
         raise ValidationError(f"Offer validation conditions failed: {status}.｜條件不符，無法套用此優惠。")
+
+    # Commit 4b: consume the PerkUsage reservation if this is a
+    # global-code checkout. The evaluator has already verified
+    # status == VALID above, which (because we pass session_key
+    # below) means either no other session holds an active
+    # reservation, or this session is the holder. We consume the
+    # latter; the former would have raised at apply_offer time.
+    if user and user.is_authenticated and session_key:
+        from accounts.models import PerkUsage
+        PerkUsage.objects.filter(
+            user=user, perk=perk,
+            consumed_at__isnull=True, cancelled_at__isnull=True,
+            session_key=session_key,
+        ).update(consumed_at=timezone.now())
 
     # 3. Increment Global Counter using row-locked atomic assignments
     success = perk.increment_usage()
@@ -1033,6 +1051,17 @@ def reverse_perk_usage_at_cancellation(order_instance):
         if perk.uses_count > 0:
             perk.uses_count = F('uses_count') - 1
             perk.save(update_fields=['uses_count'])
+
+    # Commit 4b: release the PerkUsage reservation. If the order
+    # was cancelled or its bank hold expired, the reservation must
+    # flip to cancelled_at so a future re-apply by the same user is
+    # not blocked by their own stale row.
+    if perk:
+        from accounts.models import PerkUsage
+        PerkUsage.objects.filter(
+            user=user, perk=perk, consumed_at__isnull=False,
+            cancelled_at__isnull=True,
+        ).order_by('-reserved_at').update(cancelled_at=timezone.now())
 
     # 2. Row-lock and Restore the User's personal allocation eligibility
     if user and user.is_authenticated and perk:

@@ -1,12 +1,13 @@
 # accounts/admin.py
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import UserProfile, UserProductList, Perk, CustomerVoucher, Address, Perk, UserPerk, ChatMessage, AdminTrapHit, LoginEvent, VoucherLedger
+from .models import UserProfile, UserProductList, Perk, CustomerVoucher, Address, Perk, UserPerk, ChatMessage, AdminTrapHit, LoginEvent, VoucherLedger, PerkUsage
 from django.utils.html import format_html
 from .evaluators import PerkEvaluator
 from accounts.models import CampaignAnnouncement
 from accounts.tasks import send_campaign_announcement_email_task
 from django.db import transaction
+from django.utils import timezone
 
 
 # get user model
@@ -31,7 +32,7 @@ class UserProfileAdmin(admin.ModelAdmin):
             return format_html('<img src="{}" width="30" height="30" style="border-radius: 50%; object-fit: cover;">', object.profile_picture_url)
         return "No Image"
     thumbnail.short_description = 'Profile Picture'
-    list_display = ('thumbnail', 'user', 'gender', 'color')
+    list_display = ('thumbnail', 'user', 'gender', 'gender_changes', 'color')
 
 
 class UserProductListAdmin(admin.ModelAdmin):
@@ -48,8 +49,8 @@ class AddressAdmin(admin.ModelAdmin):
 
 class PerkAdmin(admin.ModelAdmin):
     # 🌟 converted from tuples to list matrices for scalability
-    list_display = ['code', 'discount_type', 'discount_value', 'min_spend_basis', 'is_active', 'enrolment_mode', 'valid_to', 'uses_count']
-    list_filter = ['discount_type', 'is_active', 'enrolment_mode', 'funding_source', 'min_spend_basis']
+    list_display = ['code', 'discount_type', 'discount_value', 'min_spend_basis', 'family_short', 'is_active', 'enrolment_mode', 'valid_to', 'uses_count']
+    list_filter = ['discount_type', 'is_active', 'enrolment_mode', 'funding_source', 'min_spend_basis', 'perk_family']
     search_fields = ['code', 'description']
     
     readonly_fields = ['created_at', 'updated_at']
@@ -65,16 +66,21 @@ class PerkAdmin(admin.ModelAdmin):
             )
         }],
         ['Campaign Enrolment｜活動報名', {
-            'fields': ['enrolment_mode', 'enrolment_deadline'],
+            'fields': ['enrolment_mode', 'enrolment_deadline', 'perk_family'],
             'description': (
                 "OPT_IN_BY_ARTISAN requires the artisan to explicitly enrol in the "
                 "campaign via their dashboard. ENFORCED applies automatically. "
-                "NONE is for public codes like NEW_MEMBER."
+                "NONE is for public codes like NEW_MEMBER. "
+                "perk_family groups non-stackable codes — leave blank for a unique code."
             )
         }],
         ['Usage & Validity', {'fields': ['valid_from', 'valid_to', 'max_uses', 'uses_count']}],
         ['Timestamps', {'fields': ['created_at', 'updated_at']}],
     ]
+
+    @admin.display(description='Family')
+    def family_short(self, obj):
+        return (obj.perk_family[:12] + '…') if len(obj.perk_family or '') > 12 else (obj.perk_family or '—')    
 
     def save_model(self, request, obj, form, change):
         """
@@ -242,3 +248,45 @@ class VoucherLedgerAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(PerkUsage)
+class PerkUsageAdmin(admin.ModelAdmin):
+    list_display = (
+        'reserved_at', 'user', 'perk', 'session_key_short',
+        'expires_at', 'consumed_at', 'cancelled_at', 'state',
+    )
+    list_filter = ('perk', 'reserved_at')
+    search_fields = ('user__username', 'user__email', 'perk__code', 'session_key')
+    readonly_fields = (
+        'user', 'perk', 'session_key', 'reserved_at',
+        'expires_at', 'consumed_at', 'cancelled_at',
+    )
+    raw_id_fields = ('user', 'perk')
+    date_hierarchy = 'reserved_at'
+
+    def session_key_short(self, obj):
+        return (obj.session_key or "")[:12] + "…" if obj.session_key else "—"
+    session_key_short.short_description = "Session"
+
+    def state(self, obj):
+        if obj.consumed_at:
+            return "✅ consumed"
+        if obj.cancelled_at:
+            return "⊘ cancelled"
+        if obj.expires_at and obj.expires_at < timezone.now():
+            return "⏱ expired"
+        return "🔒 active"
+    state.short_description = "State"
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        # Allow deletion for testing walkthrough cleanup only. If you
+        # want the audit trail immutable in production, flip this to
+        # False and use a management command for cleanup instead.
+        return True

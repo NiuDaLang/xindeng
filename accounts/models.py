@@ -13,7 +13,7 @@ from datetime import date, timedelta
 import random
 import string
 from decimal import Decimal
-from django.db.models import F
+from django.db.models import F, Q
 from datetime import timedelta
 from PIL import Image
 import io
@@ -144,6 +144,48 @@ class UserProfile(models.Model):
     gender              = models.CharField(blank=True, max_length=10, choices=GENDER)
     blood_type          = models.CharField(blank=True, max_length=15, choices=BLOOD)
     color               = models.CharField(blank=True, max_length=15, choices=COLOR)
+    gender_changes      = models.PositiveSmallIntegerField(
+                            default=0,
+                            help_text=(
+                                "Number of times the user has changed their gender field. "
+                                "At 3+ the FEMALE_ONLY perk family is permanently locked "
+                                "for this account (P-3 in the 2026-11-30 addendum), to "
+                                "deter the perk from being used by repeated flipping. "
+                                "Incremented by save() whenever the stored value changes."
+                            ),
+                          )
+
+    def save(self, *args, **kwargs):
+        """
+        Increment gender_changes when the stored gender changes.
+
+        Read the previous value from the DB, not from the in-memory
+        instance — a form will not touch the in-memory instance's
+        gender_changes field, so it arrives at save() with the value
+        that was loaded at fetch time. Comparing against the DB
+        value is what catches the actual edit.
+
+        Only increments when the value actually differs. First-time
+        set (old="" -> new="FEMALE") counts, because the profile is
+        the source of truth for the lockout and a user should not be
+        able to establish a gender in the first place and then flip
+        it three times for free.
+
+        This is a user-facing counting rule, not a security boundary:
+        a determined user can flip through the admin. The point is to
+        make the *common* case (a user changing their mind twice and
+        then trying for a third) visibly rate-limited.
+        """
+        if self.pk:
+            previous = (
+                UserProfile.objects
+                .filter(pk=self.pk)
+                .values_list("gender", flat=True)
+                .first()
+            )
+            if previous is not None and previous != self.gender:
+                self.gender_changes = (self.gender_changes or 0) + 1
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.user.username
@@ -324,6 +366,21 @@ class Perk(models.Model):
             "threshold. Only permitted for percentage discounts; a "
             "fixed_amount campaign gated on the full cart total could "
             "exceed the participating-lines subtotal and over-discount."
+        ),
+    )
+
+    perk_family = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text=(
+            "Non-stacking group. Two active codes with the same non-empty "
+            "perk_family cannot be applied to the same order (P-6). An "
+            "empty string means 'unique to this code' — an empty family "
+            "never blocks anything. Used, for example, by seasonal "
+            "campaigns where BETA_SALE_2026 and BETA_SALE_2026_EXTRA are "
+            "alternatives, not stackable."
         ),
     )
 
@@ -641,6 +698,120 @@ class UserPerk(models.Model):
                 return f'Expiry｜有效至 {expiry_date.strftime("%Y-%m-%d")}'
                 
         return "No Expiry｜不限時"
+
+
+class PerkUsage(models.Model):
+    """
+    Reservation row for a global Perk code at apply time.
+
+    Complements UserPerk (which is the personal tracking-code table).
+    UserPerk exists for codes issued *to* the user; PerkUsage exists
+    for codes the user finds or is sent, where there is no per-user
+    allocation to reserve against but we still need to prevent
+    double-claim.
+
+    Lifecycle:
+
+      1. apply_offer succeeds for a global code -> one PerkUsage row
+         is created with session_key = request.session.session_key,
+         expires_at = now + PERK_LOCK_MINUTES. The evaluator will
+         return RESERVED_BY_OTHER for any *other* session that tries
+         to apply the same code for the same user in that window.
+
+      2. User checks out (PayPal or bank transfer) ->
+         mark_off_perk_at_checkout sets consumed_at. The row is
+         permanent; it is the audit trail that this session claimed
+         this code for this user at this time.
+
+      3. User's hold expires / order is cancelled ->
+         reverse_perk_usage_at_cancellation sets cancelled_at. The
+         row remains, permanently marked cancelled.
+
+      4. Session ends before checkout -> expires_at passes; the row
+         remains unset-but-expired. A stale-row sweeper (future
+         backlog item) can prune rows where expires_at < now() and
+         consumed_at IS NULL and cancelled_at IS NULL after a grace
+         period. Until then they are inert: the partial unique
+         constraint only fires on active rows.
+
+    Concurrency invariant:
+
+      UniqueConstraint on (user, perk) WHERE consumed_at IS NULL
+      AND cancelled_at IS NULL. At most one *active* reservation per
+      (user, perk) at any instant. Two sessions racing the same
+      user+perk will hit the constraint; the loser's apply_offer
+      catches IntegrityError and returns RESERVED_BY_OTHER.
+
+      This is what closes Case 2 (concurrent PayPal checkouts) —
+      two tabs of the same user account cannot both hold the same
+      perk reservation simultaneously.
+
+    Cross-check with UserPerk:
+
+      UserPerk already carries is_locked / locked_at / locked_by_session
+      for the *same* invariant on personal codes. PerkUsage is the
+      global-code sibling. They are deliberately separate tables —
+      UserPerk rows have a unique_code issued to a specific user
+      (one row per coupon), whereas PerkUsage rows are ephemeral
+      reservations against a single Perk row (many rows per perk,
+      at most one active per user).
+
+    Perk-family non-stacking (P-6) is enforced at apply time, not
+    here. The evaluator consults Perk.perk_family to refuse a second
+    code in the same family; PerkUsage only tracks whether *this*
+    code's reservation is active.
+    """
+
+    user          = models.ForeignKey(
+                        Account, on_delete=models.CASCADE,
+                        related_name='perk_usages',
+                    )
+    perk          = models.ForeignKey(
+                        Perk, on_delete=models.CASCADE,
+                        related_name='usages',
+                    )
+    session_key   = models.CharField(max_length=255, db_index=True)
+    reserved_at   = models.DateTimeField(auto_now_add=True)
+    expires_at    = models.DateTimeField(db_index=True)
+    consumed_at   = models.DateTimeField(null=True, blank=True)
+    cancelled_at  = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['perk', 'session_key', 'expires_at']),
+            models.Index(fields=['user', 'perk', 'expires_at']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user', 'perk'],
+                condition=Q(consumed_at__isnull=True, cancelled_at__isnull=True),
+                name='unique_active_perk_reservation_per_user',
+            ),
+        ]
+        verbose_name = 'Perk usage'
+        verbose_name_plural = 'Perk usages'
+
+    def __str__(self):
+        state = (
+            "consumed" if self.consumed_at
+            else "cancelled" if self.cancelled_at
+            else "expired" if self.expires_at < timezone.now()
+            else "active"
+        )
+        return f"{self.perk.code} for {self.user.username} ({state})"
+
+    @property
+    def is_active(self):
+        return (
+            self.consumed_at is None
+            and self.cancelled_at is None
+            and self.expires_at > timezone.now()
+        )
+
+    @property
+    def is_held_by(self):
+        """Return the session_key this row is currently held by, or None."""
+        return self.session_key if self.is_active else None
 
 
 class CustomerVoucher(models.Model):

@@ -64,3 +64,17 @@ PERK_LOCK_MINUTES = 15
 # Kept as a plain string rather than importing the model enum to avoid
 # core/policies.py depending on accounts.models.
 PERK_DEFAULT_MIN_SPEND_BASIS = 'PARTICIPATING'
+
+
+# Birthday perk window. Two-sided, [birthday - DAYS, birthday + DAYS].
+# Named separately from PERK_ANNIVERSARY_WINDOW_DAYS on purpose: the two
+# happen to share a value today, but a policy change to one (e.g. giving
+# mail-only anniversary perks a longer grace period) should not silently
+# change the birthday window. Same reasoning as VOUCHER_LOCK_MINUTES
+# vs PERK_LOCK_MINUTES.
+BIRTHDAY_WINDOW_DAYS = 7
+
+# Mail-only anniversary perk window. Same two-sided semantics as the
+# birthday window, but keyed off the customer's signup anniversary
+# rather than their date of birth.
+PERK_ANNIVERSARY_WINDOW_DAYS = 7

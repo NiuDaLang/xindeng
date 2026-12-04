@@ -482,7 +482,7 @@ class TestCapturePaypalValidationErrorHandler:
 
         call_log = []
 
-        def spy_mark_off(user, code):
+        def spy_mark_off(user, code, session_key=None):
             call_log.append((user.id, code))
             # Do NOT call the real function — its side effects
             # (Perk counter increment, UserPerk flip) would need a

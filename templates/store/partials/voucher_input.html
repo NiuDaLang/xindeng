@@ -1,5 +1,8 @@
 <!-- templates/store/partials/voucher_input.html -->
 {% load humanize %}
+{% if voucher_amount_active %}
+    {% include 'store/partials/voucher_active.html' with voucher_applied=voucher_amount_active %}
+{% else %}
 <div class="w-full space-y-1.5">
     <form hx-post="{% url 'apply_voucher' %}" hx-swap="none" class="flex gap-2 w-full">
         {% csrf_token %}
@@ -21,7 +24,6 @@
             Apply｜適用
         </button>
     </form>
-    <!-- 💡 PRODUCTION-READY BILINGUAL MICRO-NOTICE -->
     <div class="pl-1 select-none pointer-events-none">
         <p class="text-[9px] min-[360px]:text-[10px] leading-normal font-sans text-base-content/40 font-medium tracking-wide">
             * Note: Vouchers are only applicable to non-voucher purposes (i.e. they cannot be used to purchase vouchers).
@@ -30,3 +32,4 @@
         </p>
     </div>
 </div>
+{% endif %}

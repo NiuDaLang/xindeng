@@ -357,7 +357,10 @@ def capture_paypal_order(request):
                     offer_session = request.session.get("offer_applied", {})
                     offer_code = offer_session.get("offer_code")
                     if offer_code and request.user.is_authenticated:
-                        mark_off_perk_at_checkout(request.user, offer_code)
+                        mark_off_perk_at_checkout(
+                            request.user, offer_code,
+                            session_key=request.session.session_key or "",
+                        )
 
                     # Safely get or create the order on the fly
                     order, order_created = Order.objects.select_for_update().get_or_create(

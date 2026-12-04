@@ -1,4 +1,7 @@
 <!-- templates/store/partials/offer_input.html -->
+{% if offer_code_active %}
+    {% include 'store/partials/offer_active.html' with active_code=offer_code_active perk_code=offer_code_active discount=offer_discount_amount_active offer_applied_foreign=offer_discount_amount_foreign_active %}
+{% else %}
 <form hx-post="{% url 'apply_offer' %}" hx-swap="none" class="join w-full shadow-sm rounded-xl">
     {% csrf_token %}
     <input type="text" 
@@ -11,3 +14,4 @@
         Apply｜適用
     </button>
 </form>
+{% endif %}
