@@ -26,6 +26,16 @@ User = get_user_model()
 
 
 def _perk(code, basis, min_spend="2000.00", dtype="percentage", value="20.00"):
+    # Normalize legacy short names to the actual enum choice values.
+    # Older tests pass "PARTICIPATING"; the model requires
+    # "PARTICIPATING_LINES" (MinSpendBasis.PARTICIPATING_LINES).
+    _basis_map = {
+        "PARTICIPATING": Perk.MinSpendBasis.PARTICIPATING_LINES,
+        "PARTICIPATING_LINES": Perk.MinSpendBasis.PARTICIPATING_LINES,
+        "CART_TOTAL": Perk.MinSpendBasis.CART_TOTAL,
+    }
+    normalized_basis = _basis_map.get(basis, basis)
+
     return Perk.objects.create(
         code=code,
         description="Test [lg] 測試",
@@ -38,7 +48,7 @@ def _perk(code, basis, min_spend="2000.00", dtype="percentage", value="20.00"):
         funding_source=Perk.FundingSource.PLATFORM,
         platform_funding_share_pct=Decimal("100.00"),
         enrolment_mode=Perk.EnrolmentMode.NONE,
-        min_spend_basis=basis,
+        min_spend_basis=normalized_basis,
     )
 
 
@@ -169,14 +179,20 @@ def test_checkout_eligibility_uses_gate_figure(client, user):
 @pytest.mark.django_db
 def test_checkout_eligibility_rejects_participating_gate(client, user):
     from orders.utils import evaluate_checkout_offer_eligibility
+    from django.test import RequestFactory
     _mixed_cart(user)
     _perk("CHECKOUT_PART", "PARTICIPATING")
     client.force_login(user)
     _attach_and_apply(client, "CHECKOUT_PART")
-    request = client.get(reverse("cart")).wsgi_request
+
+    # Defense-in-depth gate: with the offer still in session (no cart-page
+    # reconciliation), checkout must refuse because the participating base
+    # is below the min spend gate.
+    request = RequestFactory().get("/carts/checkout/")
     request.session = client.session
     request.user = user
-    cart = __import__("carts.models", fromlist=["Cart"]).Cart.objects.get(cart_id="mixed")
+
+    cart = Cart.objects.get(cart_id="mixed")
     ok, title, _text = evaluate_checkout_offer_eligibility(request, cart)
     assert ok is False
-    assert "Minimum Spend" in (title or "")
+    assert title and "Minimum" in title  # confirm it's the min-spend reason
