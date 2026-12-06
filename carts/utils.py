@@ -535,40 +535,6 @@ def calculate_foreign_amount(request, cny_amount):
     return foreign_currency_symbol, foreign_format(converted, foreign_currency_code)
 
 
-# def get_row_oob(row_id, label_en, label_zh, id_local, id_foreign, amount=0.00, amount_foreign=0.00, symbol="", is_integer=False, show=True):
-#     """Surgically formats dynamic table row updates for out-of-band HTMX swaps."""
-#     try:
-#         clean_amount = Decimal(str(amount).replace(",", "")) if amount is not None else Decimal("0.00")
-#     except (ValueError, TypeError, InvalidOperation):
-#         clean_amount = Decimal("0.00")
-
-#     hidden_class = "" if show else "hidden"
-#     val_local = f"¥ {intcomma(f'{clean_amount:.2f}')}"
-    
-#     if amount_foreign is not None and show:
-#         try:
-#             clean_foreign = Decimal(str(amount_foreign).replace(",", ""))
-#             val_foreign = f"{symbol} {intcomma(f'{clean_foreign:.0f}')}" if is_integer else f"{symbol} {intcomma(f'{clean_foreign:.2f}')}"
-#         except (ValueError, TypeError, InvalidOperation):
-#             zero_str = "0" if is_integer else "0.00"
-#             val_foreign = f"{symbol} {zero_str}"
-#     else:
-#         zero_str = "0" if is_integer else "0.00"
-#         val_foreign = f"{symbol} {zero_str}" if show else ""
-
-#     return f"""
-#         <tr id="{row_id}" class="font-normal {hidden_class}" hx-swap-oob="true">
-#             <td class="py-1 text-left text-xs/4">{label_en}<br>{label_zh}</td>
-#             <td class="py-1 mr-2 text-right text-sm">
-#                 <span id="{id_local}">{val_local}</span>
-#             </td>
-#             <td class="py-1 text-right text-info-content text-sm">
-#                 <span id="{id_foreign}">{val_foreign}</span>
-#             </td>
-#         </tr>
-#     """.strip().replace("\n", "").replace("    ", "")
-
-
 def get_row_oob(row_id, label_en, label_zh, id_local, id_foreign, amount=0.00, amount_foreign=0.00, symbol="", is_integer=False, show=True):
     """Safely handles price conversions and hands rendering control over to Django templates."""
     try:
@@ -1549,6 +1515,14 @@ def update_offer(request, cart):
 
 def get_cart_summary_oob(request, cart, is_integer, foreign_currency_code, foreign_currency_symbol, locked_rate):
     """Helper to render the full cart summary table body as an OOB swap."""
+    
+    # Reconcile session against the live cart before reading. The offer
+    # discount is authoritative only after update_offer has re-run against
+    # the current cart contents. Without this, a second browser session
+    # that didn't mutate the cart renders a stale discount against fresh
+    # subtotals (Gotcha 118, multi-tab drift).
+    update_offer(request, cart)
+
     def get_session_fx(key, nested_key):
         return request.session.get(key, {}).get(nested_key, "0")
     
@@ -1567,7 +1541,10 @@ def get_cart_summary_oob(request, cart, is_integer, foreign_currency_code, forei
     cny_electronic = cart.get_e_products_subtotal()
     cny_voucher_p = cart.get_voucher_products_subtotal()
 
-    fx_physical_str = get_session_fx("shipping_data", "physical_products_total_foreign")
+    fx_physical_str = format_fx_value(
+        clean_model_fx(cart.get_physical_products_subtotal_foreign(foreign_currency_code, locked_rate)), 
+        foreign_currency_code
+    )
     fx_electronic_str = format_fx_value(clean_model_fx(cart.get_e_products_subtotal_foreign(foreign_currency_code, locked_rate)), foreign_currency_code)
     fx_voucher_p_str = format_fx_value(clean_model_fx(cart.get_voucher_products_subtotal_foreign(foreign_currency_code, locked_rate)), foreign_currency_code)
 
@@ -1717,23 +1694,16 @@ def update_cart_totals(request, updated_cart_items, cart):
     symbol = CURRENCY_SYMBOL.get(currency_code, '$')
     rate = _get_rate_for_request(request, currency_code)
 
-    has_physical_items = updated_cart_items.filter(product_variation__product__is_physical=True).exists()
-    has_e_items = updated_cart_items.filter(product_variation__product__is_physical=False, product_variation__product__is_voucher=False).exists()
-    has_cash_voucher_items = updated_cart_items.filter(product_variation__product__is_voucher=True).exists()
-
     cny_physical = Decimal(str(cart.get_physical_products_subtotal() or 0).replace(",", ""))
     cny_electronic = Decimal(str(cart.get_e_products_subtotal() or 0).replace(",", ""))
     cny_voucher_p = Decimal(str(cart.get_voucher_products_subtotal() or 0).replace(",", ""))
     
-    # Force a master ledger calculation pass to align session indicators first
+    # Side-effect call: refresh session['shipping_data'] and the offer/voucher
+    # foreign twins so the checkout view's CheckoutInfo write stays coherent.
+    # The three fx_* values below are computed from the model, not from these.
     _, _, _ = update_total_payable(request, cart)
 
-    # Pull the frozen component parameters straight out of session safety logs
-    def get_clean_fx(key, nested_key):
-        val = request.session.get(key, {}).get(nested_key, "0")
-        return Decimal(str(val).replace(",", ""))
-
-    fx_physical = get_clean_fx("shipping_data", "physical_products_total_foreign")
+    fx_physical = quantize_amount(cny_physical * rate, currency_code)
     fx_electronic = quantize_amount(cny_electronic * rate, currency_code)
     fx_voucher_p = quantize_amount(cny_voucher_p * rate, currency_code)
 

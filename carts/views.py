@@ -24,7 +24,7 @@ from reviews.views import check_user_has_purchased_product
 from django.views.decorators.cache import never_cache
 from django.contrib.auth import get_user_model
 
-from .utils import get_available_services, calculate_shipping_cost,\
+from .utils import get_available_services, calculate_shipping_cost, update_offer,\
 htmx_invalid_offer_response, handle_perk_status, htmx_invalid_voucher_response, calculate_foreign_amount, \
 get_grand_total_before_voucher, update_applied_voucher, update_total_payable, get_currency_format, broadcast_cart_change, \
 get_or_lock_checkout_rate, get_cash_voucher_balance, update_costs_oobs, get_cart_totals, update_header_cart_summary,\
@@ -753,6 +753,11 @@ def cart(request):
     # 2. 🔥 FORCE MASTER LEDGER ENGINE RECALCULATION
     # Runs our unified component summation before building the template data context
     _, fmt_cny_payable, fmt_fx_payable = update_total_payable(request, cart)
+    
+    # Reconcile offer_applied against live cart before reading into context.
+    # Same reasoning as get_cart_summary_oob: the session string is a cache
+    # of a prior update_offer run, not a source of truth.
+    update_offer(request, cart)
 
     def get_session_fx(key, nested_key, fallback_val):
         val = request.session.get(key, {}).get(nested_key, None)
