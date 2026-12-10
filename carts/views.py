@@ -10,7 +10,7 @@ from django.shortcuts import get_object_or_404
 from django.contrib.auth.decorators import login_required
 from accounts.data import DESTINATIONS_GLOBAL, DESTINATIONS_GREATER_CHINA, DESTINATIONS_MAINLAND_CHINA, CURRENCIES, CURRENCY_SYMBOL
 from core.currency import foreign_symbol
-from core.policies import RATE_LOCK_HOURS, VOUCHER_LOCK_MINUTES, PERK_LOCK_MINUTES
+from core.policies import RATE_LOCK_HOURS, PERK_LOCK_MINUTES
 from django.db import IntegrityError, transaction
 from datetime import timedelta as _td
 
@@ -24,11 +24,12 @@ from reviews.views import check_user_has_purchased_product
 from django.views.decorators.cache import never_cache
 from django.contrib.auth import get_user_model
 
-from .utils import get_available_services, calculate_shipping_cost, update_offer,\
+from .utils import get_available_services, calculate_shipping_cost, update_offer, get_total_wallet_funds,\
 htmx_invalid_offer_response, handle_perk_status, htmx_invalid_voucher_response, calculate_foreign_amount, \
 get_grand_total_before_voucher, update_applied_voucher, update_total_payable, get_currency_format, broadcast_cart_change, \
 get_or_lock_checkout_rate, get_cash_voucher_balance, update_costs_oobs, get_cart_totals, update_header_cart_summary,\
-get_cart_summary_oob, annotate_cart_line_participation, _unlock_vouchers_for_session, _lock_vouchers_for_session
+get_cart_summary_oob, annotate_cart_line_participation, _unlock_vouchers_for_session, _lock_vouchers_for_session,\
+refresh_applied_voucher_lock
 
 from accounts.models import Perk, CustomerVoucher, UserPerk, UserProfile, PerkUsage
 from .forms import ProformaInvoiceForm
@@ -40,7 +41,7 @@ from django.template.loader import render_to_string
 from django.contrib.humanize.templatetags.humanize import intcomma
 from django.template.defaultfilters import floatformat
 from accounts.evaluators import PerkEvaluator
-from django.db.models import F, Sum
+from django.db.models import Sum
 # from .tax import calculate_free_port_tax, calculate_australia_tax, calculate_new_zealand_tax,calculate_singapore_tax,calculate_malaysia_tax,calculate_korea_tax,calculate_japan_tax, calculate_taiwan_tax
 from core.image_utils import safe_image_url
 from django.utils import timezone as _tz
@@ -593,6 +594,8 @@ def get_cart_item_info(request):
 
 
 def cart(request):
+    print("Cart view: session applied_voucher = ", request.session.get("applied_voucher"))
+    print("Cart request headers:", request.headers.get("HX-Request"), request.headers.get("HX-Target"))
     user = request.user if request.user.is_authenticated else None
     cart_id = _cart_id(request)
     wishlist = None
@@ -711,10 +714,10 @@ def cart(request):
         request.session.modified = True
 
     try:
-        print("try bloc")
         if user:
-            print("user: ", user)
             cart, created = Cart.objects.get_or_create(user=user, defaults={'cart_id': cart_id})
+            if cart: 
+                refresh_applied_voucher_lock(request, cart)
             wishlist = UserProductList.objects.filter(user=user, list_type='WISHLIST').order_by('-added_date') or None 
             if wishlist:
                 for wish in wishlist:
@@ -727,7 +730,6 @@ def cart(request):
             total_payable, total_payable_foreign = get_grand_total_before_voucher(request, cart)
             max_voucher_enterable = min(cash_voucher_balance, total_payable)
         else:
-            print("cart: ", cart)
             cart, created = Cart.objects.get_or_create(cart_id=cart_id, user=None)
             cash_voucher_balance = None
 
@@ -736,7 +738,6 @@ def cart(request):
             'product_variation__product__is_voucher',  
             'product_variation__product__product_name' 
         )
-        print("cart_items: ", cart_items)
         has_physical_items = cart_items.filter(product_variation__product__is_physical=True).exists()
         has_e_items = cart_items.filter(product_variation__product__is_physical=False, product_variation__product__is_voucher=False).exists()
         has_cash_voucher_items = cart_items.filter(product_variation__product__is_voucher=True).exists()
@@ -856,7 +857,7 @@ def cart(request):
     # Extract the custom notification context parameters
     stale_alert = request.session.pop("show_stale_checkout_alert", None)
     context["stale_checkout_alert"] = stale_alert
-
+    print("LENGTH OF RENDERED HTML:", len(render(request, 'store/cart.html', context).content))
     return render(request, 'store/cart.html', context)
 
 
@@ -1275,72 +1276,100 @@ def apply_voucher(request):
         )
 
     cart = Cart.objects.get(user=user)
-    voucher_balance = get_cash_voucher_balance(request)
 
     try:
         user_input = Decimal(str(request.POST.get('voucher_amount', '0')).replace(",", ""))
     except (ValueError, TypeError):
-        return htmx_invalid_voucher_response(request, voucher_balance, "Input Error\n輸入錯誤", "Please enter a valid number.<br>請輸入有效的數字。")
+        return htmx_invalid_voucher_response(
+            request, get_cash_voucher_balance(request),
+            "Input Error\n輸入錯誤",
+            "Please enter a valid number.<br>請輸入有效的數字。",
+        )
 
     if user_input <= 0:
-        return htmx_invalid_voucher_response(request, voucher_balance, "Input Error\n輸入錯誤", "Amount must be greater than zero.<br>輸入金額必須大於0。")
+        return htmx_invalid_voucher_response(
+            request, get_cash_voucher_balance(request),
+            "Input Error\n輸入錯誤",
+            "Amount must be greater than zero.<br>輸入金額必須大於0。",
+        )
 
-    grand_total, grand_total_foreign = get_grand_total_before_voucher(request, cart)
-
-    limit = min(voucher_balance, grand_total)
-    formatted_limit = intcomma(f"{limit:.2f}")
-    if user_input > limit:
-        return htmx_invalid_voucher_response(request, str(voucher_balance), "Input Error\n輸入錯誤", f"You can only apply up to CNY {formatted_limit} to this order.<br>最高抵扣金额为 CNY {formatted_limit}。")
-
-    # ── Lock CustomerVoucher rows for the session ──
-    # Option A (from the walkthrough 2026-12-04): lock at apply time,
-    # FIFO by created_date, matching the checkout view's locking logic.
-    # The lock makes the balance reflect committed funds immediately
-    # (get_cash_voucher_detailed_balance excludes rows locked by OTHER
-    # sessions — the caller's own locked rows still count, so the
-    # balance for THIS session is unchanged; but the balance the
-    # UI renders is total_wallet_funds, which excludes nothing on
-    # account of the caller. The lock's *purpose* is:
-    #   (a) If another session of the same user tries to apply voucher,
-    #       they see the *effective* balance as reduced (their
-    #       get_cash_voucher_detailed_balance excludes locked rows
-    #       from OTHER sessions).
-    #   (b) On reload, the lock state is preserved in the DB, so the
-    #       badge and balance and summary can all be reconciled from
-    #       DB + session without divergence.
-    # The amount of the lock equals user_input.
     session_key = request.session.session_key or ""
     if not session_key:
         return htmx_invalid_voucher_response(
-            request, voucher_balance,
+            request, get_cash_voucher_balance(request),
             "Session Error｜連線錯誤",
             "Your session has not been initialised. Please refresh the page and try again.<br>您的連線尚未建立，請重新整理頁面後再試。",
         )
 
+    total_funds = get_total_wallet_funds(request)          # wallet total, unaffected by locks
+    available = get_cash_voucher_balance(request)          # total - sum(locked_amount)
+
+    grand_total, _ = get_grand_total_before_voucher(request, cart)
+    max_usable = min(total_funds, grand_total)
+
+    # Hard ceiling: can't apply more than the wallet has, ever. This is
+    # checked against total_funds (not available) because a takeover
+    # could recover the locked portion if the user confirms.
+    if user_input > max_usable:
+        return htmx_invalid_voucher_response(
+            request, available,
+            "Input Error\n輸入錯誤",
+            f"You can only apply up to CNY {max_usable:.2f} to this order."
+            f"<br>最高抵扣金額為 CNY {max_usable:.2f}。",
+        )
+
+    # Single-session rule: if ANY other session holds a lock, every
+    # apply attempt goes through the SWAL gate, regardless of amount.
+    locked_by_other = CustomerVoucher.objects.filter(
+        owner=user, locked_amount__gt=0,
+    ).exclude(locked_by_session=session_key).aggregate(
+        total=Sum('locked_amount'),
+    )['total'] or Decimal('0.00')
+
+    if locked_by_other > 0:
+        # The response body carries the current #voucher-balance OOB, so
+        # the badge is updated to `available` (the correct amount) even
+        # before the SWAL fires. On cancel, the badge is already correct.
+        # On confirm, force_takeover_voucher re-renders the badge with
+        # the taken-over value.
+        badge_html = (
+            f'<span id="voucher-balance" hx-swap-oob="true" '
+            f'class="badge badge-neutral font-mono text-xs px-2.5 py-2.5 '
+            f'rounded-lg border-none tracking-wide shrink-0">'
+            f'CNY {intcomma(f"{available:.2f}")}'
+            f'</span>'
+        )
+        response = HttpResponse(badge_html, status=200)
+        response['HX-Trigger'] = json.dumps({
+            "voucherLockConflict": {
+                "available": str(available),
+                "locked": str(locked_by_other),
+                "requested": str(user_input),
+                "total_funds": str(total_funds),
+            }
+        })
+        return response
+    # No conflict: this session is (or will be) the sole lock-holder.
     with transaction.atomic():
-        # Release any prior locks held by this session before acquiring fresh ones.
         _unlock_vouchers_for_session(user, session_key)
         locked_rows, total_locked = _lock_vouchers_for_session(
             user, session_key, user_input,
         )
 
-    # If we could not lock the full amount (race — another session consumed rows),
-    # tell the user. This is extremely rare because the balance was checked above.
     if total_locked < user_input - Decimal('0.01'):
         _unlock_vouchers_for_session(user, session_key)
         return htmx_invalid_voucher_response(
-            request, voucher_balance,
+            request, get_cash_voucher_balance(request),
             "Voucher Balance Engaged｜現金券已被佔用",
-            "Part of your voucher balance is locked in another checkout window. "
-            "Please complete that session or wait a few minutes.<br>"
-            "您套用的部分現金券金額正於另一個視窗結帳中。請於該視窗完成交易，或等待幾分鐘後再試。",
+            "Part of your voucher balance is being claimed elsewhere. "
+            "Please try again.<br>部分現金券金額正被其他視窗佔用，請重試。",
         )
 
-    # Session tracks the *requested* amount, not total_locked. If lock was
-    # partial (rare race, refused above), we would not reach here.
+    # Re-read from DB after the lock, so the badge reflects the
+    # post-lock state (which already excludes this session's new lock).
+    post_apply_available = get_cash_voucher_balance(request)
     formatted_voucher_applied = intcomma(f"{user_input:.2f}")
-    remaining_balance = max(voucher_balance - user_input, 0)
-    formatted_cash_voucher_balance = intcomma(f"{remaining_balance:.2f}")
+    formatted_cash_voucher_balance = intcomma(f"{post_apply_available:.2f}")
 
     context = {'voucher_applied': user_input}
     voucher_wrapper_oob = render_to_string('store/partials/voucher_active.html', context, request=request)
@@ -1359,8 +1388,114 @@ def apply_voucher(request):
     }
     request.session.modified = True
 
-    updated_summary_total_oob_string, amount, amount_foreign = update_total_payable(request, cart)
+    updated_summary_total_oob_string, _, _ = update_total_payable(request, cart)
     final_payload = voucher_wrapper_oob + oob_html_1 + oob_html_2 + updated_summary_total_oob_string
+    broadcast_cart_change(request)
+    return HttpResponse(final_payload)
+
+
+@require_POST
+def force_takeover_voucher(request):
+    """
+    Force-unlock voucher rows held by other sessions for this user, then
+    re-lock the requested amount for the current session.
+
+    Called by the "Another cart is holding your voucher" SweetAlert confirm
+    branch. The conflict was detected in apply_voucher; this endpoint
+    resolves it by explicitly ceding priority to the caller.
+
+    Not idempotent: calling this will always unlock-then-relock. Safe to
+    call while inside a normal HTMX request, but do not call it from any
+    path that has not just shown the user the conflict modal.
+    """
+    user = request.user
+    if not user.is_authenticated:
+        return JsonResponse({"status": "error"}, status=403)
+
+    session_key = request.session.session_key or ""
+    if not session_key:
+        return JsonResponse({"status": "error"}, status=400)
+
+    try:
+        user_input = Decimal(str(request.POST.get('voucher_amount', '0')).replace(",", ""))
+    except (ValueError, TypeError):
+        return JsonResponse({"status": "error", "message": "Invalid amount"}, status=400)
+
+    if user_input <= 0:
+        return JsonResponse({"status": "error", "message": "Invalid amount"}, status=400)
+
+    cart = Cart.objects.get(user=user)
+
+    with transaction.atomic():
+        # 1. Release ALL locks for this user, regardless of session.
+        CustomerVoucher.objects.filter(
+            owner=user, locked_amount__gt=0,
+        ).update(
+            is_locked=False, locked_at=None, locked_by_session=None,
+            locked_amount=Decimal('0.00'),
+        )
+
+        # 2. Re-acquire the requested amount for the current session.
+        locked_rows, total_locked = _lock_vouchers_for_session(
+            user, session_key, user_input,
+        )
+
+    if total_locked < user_input - Decimal('0.01'):
+        # Race: another session consumed the rows between release and
+        # re-acquire. Extremely rare; treat as a plain insufficient-funds
+        # case and tell the user.
+        return htmx_invalid_voucher_response(
+            request, str(get_cash_voucher_balance(request)),
+            "Voucher Balance Engaged｜現金券已被佔用",
+            "Part of your voucher balance was claimed in another window "
+            "while we were transferring the lock. Please try again.<br>"
+            "在轉移鎖定期間，部分現金券金額已被其他視窗佔用，請重試。",
+        )
+
+    # 3. Update session state.
+    formatted_voucher_applied = intcomma(f"{user_input:.2f}")
+    
+    # Read the actual post-lock balance
+    post_apply_available = get_cash_voucher_balance(request)
+    formatted_cash_voucher_balance = intcomma(f"{post_apply_available:.2f}")
+
+    request.session["applied_voucher"] = {
+        "applied_voucher_amount": str(user_input),
+        "applied_voucher_amount_foreign": str(
+            calculate_foreign_amount(request, user_input)[1]
+        ).replace(",", ""),
+    }
+    request.session.modified = True
+
+    # 4. Render the standard applied-voucher payload: wrapper + balance
+    #    badge + summary row + total payable, identical to apply_voucher's
+    #    success path so the caller does not need to branch on which
+    #    endpoint resolved the apply.
+    context = {'voucher_applied': user_input}
+    voucher_wrapper_oob = render_to_string(
+        'store/partials/voucher_active.html', context, request=request,
+    )
+
+    oob_html_1 = (
+        f'<span id="voucher-balance" hx-swap-oob="true" '
+        f'class="badge badge-neutral font-mono text-xs px-2.5 py-2.5 rounded-lg '
+        f'border-none tracking-wide shrink-0">CNY {formatted_cash_voucher_balance}</span>'
+    )
+
+    foreign_currency_symbol, formatted_voucher_applied_foreign = (
+        calculate_foreign_amount(request, user_input)
+    )
+    oob_html_2 = f'''
+        <span id="summary_voucher_applied" hx-swap-oob="true">¥ ({formatted_voucher_applied})</span>
+        <span id="summary_voucher_applied_foreign" hx-swap-oob="true">{ foreign_currency_symbol } ({formatted_voucher_applied_foreign})</span>
+    '''
+
+    updated_summary_total_oob_string, _, _ = update_total_payable(request, cart)
+
+    final_payload = (
+        voucher_wrapper_oob + oob_html_1 + oob_html_2
+        + updated_summary_total_oob_string
+    )
     broadcast_cart_change(request)
     return HttpResponse(final_payload)
 
@@ -1421,7 +1556,6 @@ def reset_voucher(request):
         return HttpResponse(fallback_oob)   
 
 
-# views.py
 @require_POST
 def update_cart_item_qty(request, item_id):
     """
@@ -2185,6 +2319,7 @@ def add_to_favorite(request, variation_id):
 
 @never_cache
 def checkout(request):
+    print("Checkout view: session applied_voucher = ", request.session.get("applied_voucher"))
     user = request.user
 
     # Fetch the cart based on authentication status
@@ -2217,7 +2352,40 @@ def checkout(request):
             return response
         messages.warning(request, "Your session has changed or your cart is empty.｜您的工作階段已變更或購物車已空，請重新檢視。")
         return redirect('cart')
-            
+
+    # ── NEW: Validate applied voucher against DB ──
+    # If another session executed a takeover between A's cart landing
+    # and A's checkout arrival, A's session may still show "¥50 applied"
+    # even though the lock now belongs to B. refresh_applied_voucher_lock
+    # re-acquires (or wipes) to bring the session into agreement with the
+    # DB. Without this, A lands on checkout with a stale "¥50 applied",
+    # and only discovers the loss at payment time via VoucherBalanceError.
+    if user.is_authenticated and cart:
+        _voucher_before = Decimal(
+            str(request.session.get("applied_voucher", {})
+                .get("applied_voucher_amount", "0")).replace(",", "")
+        )
+        refresh_applied_voucher_lock(request, cart)
+        _voucher_after = Decimal(
+            str(request.session.get("applied_voucher", {})
+                .get("applied_voucher_amount", "0")).replace(",", "")
+        )
+        if _voucher_before > 0 and _voucher_after == 0:
+            msg = (
+                "Your voucher was released because another cart claimed "
+                "the balance. Please reapply.｜您的現金券已被另一個購物車"
+                "佔用，請重新套用。"
+            )
+            if request.headers.get("HX-Request"):
+                response = HttpResponse("", status=200)
+                response["HX-Redirect"] = "/carts/cart/"
+                # The messages framework won't persist across an HX-Redirect
+                # cleanly unless the session is saved. Store it for the cart view.
+                messages.warning(request, msg)
+                return response
+            messages.warning(request, msg)
+            return redirect("cart")
+
     # -------------------------------------------------------------
     # 1. SHARED PRE-FLIGHT BOUNDARY CONTEXT (Executes for both GET & POST)
     # -------------------------------------------------------------
@@ -2329,9 +2497,6 @@ def checkout(request):
         - clean_for_db(cart.get_e_products_subtotal_foreign(current_currency_code, locked_rate)) 
         - clean_for_db(cart.get_voucher_products_subtotal_foreign(current_currency_code, locked_rate))
     )
-   
-    # has_e_items = cart_items.filter(product_variation__product__is_physical=False, product_variation__product__is_voucher=False).exists()
-    # has_voucher_items = cart_items.filter(product_variation__product__is_voucher=True).exists()
 
     if has_physical_items and has_voucher_items:
         display_mode = "PHYSICAL_AND_VOUCHER"
@@ -2443,6 +2608,36 @@ def checkout(request):
             target_voucher_lock = Decimal(str(applied_voucher_str).replace(",", ""))
 
             if user.is_authenticated and target_voucher_lock > 0:
+                current_session_lock_total = CustomerVoucher.objects.filter(
+                    owner=user, locked_by_session=current_session_key, locked_amount__gt=0,
+                ).aggregate(total=Sum('locked_amount'))['total'] or Decimal('0.00')
+
+                if current_session_lock_total < target_voucher_lock - Decimal('0.01'):
+                    # Bounce
+                    request.session.pop("applied_voucher", None)
+                    request.session.modified = True
+                    if request.headers.get("HX-Request"):
+                        response = HttpResponse(status=200)
+                        response["HX-Trigger"] = json.dumps({
+                            "errorMssg": {
+                                "title": "Voucher Lock Lost｜現金券鎖定已失效",
+                                "text": (
+                                    "Another cart claimed this voucher balance "
+                                    "while you were checking out. Please reapply "
+                                    "the voucher or continue without it.<br>"
+                                    "在您結帳期間，此現金券金額已被另一個購物車佔用。"
+                                    "請重新套用，或直接繼續結帳。"
+                                ),
+                                "redirect_url": "/carts/cart/",
+                            }
+                        })
+                        return response
+                    messages.error(
+                        request,
+                        "Voucher lock lost to another cart. Please reapply.｜現金券已被另一個購物車佔用，請重新套用。",
+                    )
+                    return redirect("cart")
+
                 true_allowed_balance = get_cash_voucher_balance(request)
 
                 if target_voucher_lock > true_allowed_balance:
@@ -2548,61 +2743,6 @@ def checkout(request):
                             up_perk.locked_by_session = current_session_key
                             up_perk.save(update_fields=['is_locked', 'locked_at', 'locked_by_session'])
                             print(f"🔒 [Lock System] Coupon {applied_code} successfully secured for session: {current_session_key}")
-
-            # ─────────────────────────────────────────────────────────────
-            # 🔒 CASH VOUCHER LOCK ENFORCER: Secure wallet funds at checkout
-            # ─────────────────────────────────────────────────────────────
-            applied_voucher_str = voucher_data.get("applied_voucher_amount", "0.00")
-            target_voucher_lock = Decimal(str(applied_voucher_str).replace(",", ""))
-
-            if user.is_authenticated and target_voucher_lock > 0:
-                with transaction.atomic():
-                    fifteen_minutes_ago = timezone.now() - timezone.timedelta(minutes=VOUCHER_LOCK_MINUTES)
-                    
-                    # Fetch all unspent voucher rows under an exclusive database write lock
-                    vouchers_to_lock = CustomerVoucher.objects.select_for_update().filter(
-                        owner=user,
-                        is_used=False,
-                        balance__gt=0
-                    ).order_by('created_date') # FIFO ordering
-                    
-                    # Filter available funds in-memory, excluding competing active locks
-                    unlocked_pool = [
-                        v for v in vouchers_to_lock 
-                        if not v.is_locked or v.locked_at < fifteen_minutes_ago or v.locked_by_session == current_session_key
-                    ]
-                    
-                    total_unlocked_funds = sum(v.balance for v in unlocked_pool)
-                    
-                    if target_voucher_lock > total_unlocked_funds:
-                        # 🛑 BLOCK EXPLOIT: Competing tabs have already claimed/locked these voucher funds!
-                        if request.headers.get("HX-Request"):
-                            response = HttpResponse(status=200)
-                            response["HX-Trigger"] = json.dumps({
-                                "errorMssg": {
-                                    "title": "Voucher Balance Engaged｜現金券已被佔用",
-                                    "text": "Part of your applied voucher balance is locked in another active checkout window. Please complete that session or wait 15 minutes.<br>您套用的部分現金券金額正於另一個分頁結帳中。請於該分頁完成交易，或等待15分鐘解鎖後再試。",
-                                    "redirect_url": "/carts/cart/"
-                                }
-                            })
-                            return response
-                        messages.error(request, "Voucher funds are currently locked in another session.｜現金券正於另一個視窗結帳中。")
-                        return redirect('cart')
-                        
-                    # 📝 ACQUISITION: Commit session locks to the required voucher rows
-                    remaining_to_lock = target_voucher_lock
-                    for voucher in unlocked_pool:
-                        if remaining_to_lock <= 0:
-                            break
-                        
-                        # Mark this specific voucher row as locked by the current session
-                        voucher.is_locked = True
-                        voucher.locked_at = timezone.now()
-                        voucher.locked_by_session = current_session_key
-                        voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session'])
-                        
-                        remaining_to_lock -= voucher.balance
-                        print(f"🔒 [Voucher Lock] Secured voucher row {str(voucher.id)[:8]} for session {current_session_key}")
 
             try:
                 proforma_invoice = ProformaInvoice.objects.filter(cart=cart).order_by('-updated_at').first()

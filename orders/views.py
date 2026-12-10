@@ -272,7 +272,8 @@ def place_order(request, proforma_invoice_no):
 
                         voucher_changes = []
                         if voucher_to_spend > 0 and request.user.is_authenticated:
-                            voucher_changes = execute_atomic_voucher_deduction(request.user, voucher_to_spend)
+                            session_key = request.session.session_key or ""
+                            voucher_changes = execute_atomic_voucher_deduction(request.user, session_key, voucher_to_spend)
 
                         # 🎯 ATOMIC COUPON MARK-OFF EXECUTION
                         offer_session = request.session.get("offer_applied", {})
@@ -784,7 +785,8 @@ def complete_zero_due_voucher_order(request):
             voucher_changes = []
             if voucher_to_spend > 0:
                 # 🌟 THIS IS THE CRITICAL LINE THAT DECRIMENTS YOUR WALLET LEDGERS ATOMICALLY
-                voucher_changes = execute_atomic_voucher_deduction(request.user, voucher_to_spend)
+                session_key = request.session.session_key or ""
+                voucher_changes = execute_atomic_voucher_deduction(request.user, session_key, voucher_to_spend)
 
             # Mark-off coupons/promotions if applicable.
             # A ValidationError propagates out of the atomic block (rolling

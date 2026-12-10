@@ -86,6 +86,9 @@
             </ul>
         </div>
 
+        <!-- Alerts -->
+        {% include 'includes/alerts.html' %}
+
         <!-- 🌐 LAYER 3: ASYMMETRIC GRID INTERACTION DASHBOARD -->
         <div class="flex flex-col lg:flex-row justify-between items-start gap-6 lg:gap-8 xl:gap-10 w-full mt-6">
             <!-- 🛠️ LEFT CANVASS PILLAR: WORKSPACE INFORMATION INPUT FORMS (Wider width) -->
@@ -610,6 +613,32 @@
     </main>
 </div>
 <script>
+// ── Top of script: BFCache + dialog safety net ──
+// Runs as early as possible so Safari's bfcache restore cannot leave
+// dialogs open. On checkout this is essential because the checkout page
+// is reached via a state-changing redirect; a stale restored DOM would
+// show the address or thread modal over a page the user did not intend.
+window.addEventListener("pageshow", function(event) {
+    document.querySelectorAll('dialog').forEach(d => {
+        try { d.close(); } catch (e) {}
+    });
+    if (window.Swal && Swal.isVisible && Swal.isVisible()) {
+        Swal.close();
+    }
+
+    let isBackForward = false;
+    if (window.performance && typeof window.performance.getEntriesByType === "function") {
+        const navEntries = window.performance.getEntriesByType("navigation");
+        if (navEntries && navEntries.length > 0) {
+            isBackForward = navEntries[0].type === "back_forward";
+        }
+    }
+    const historyTraversal = event.persisted || isBackForward;
+    if (historyTraversal) {
+        window.location.reload();
+    }
+});
+
 if (!window.htmxHistoryScrubberAttached) {
     document.body.addEventListener('htmx:beforeHistorySave', function(evt) {
         document.querySelectorAll('[hx-swap-oob]').forEach(el => el.removeAttribute('hx-swap-oob'));
@@ -818,27 +847,8 @@ document.body.addEventListener('htmx:beforeLeave', function cleanupCheckoutPage(
 
     document.addEventListener("DOMContentLoaded", runCompleteFormSync);
     
-    window.addEventListener("pageshow", function(event) {
-        console.log("pageshow execution pass log initialized.");
-        
-        // 🌟 FIX: Safe verification block preventing empty performance array access crashes
-        let isBackForward = false;
-        if (window.performance && typeof window.performance.getEntriesByType === "function") {
-            const navEntries = window.performance.getEntriesByType("navigation");
-            if (navEntries && navEntries.length > 0) {
-                isBackForward = navEntries[0].type === "back_forward";
-            }
-        }
-        
-        const historyTraversal = event.persisted || isBackForward;
-        if (historyTraversal) {
-            console.warn("🚨 Stale navigation state detected. Refreshing page.");
-            window.location.reload();
-            return;
-        }
-        
-        setTimeout(runCompleteFormSync, 50);
-    });
+    setTimeout(runCompleteFormSync, 50);
+
 })();
 </script>
 {% endblock %}

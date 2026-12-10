@@ -25,6 +25,12 @@
                         RMB <span class="text-teal-600 font-black">{{ wallet_balance|default:"0.00"|floatformat:2|intcomma }}</span>
                     </div>
                 </div>
+                {% if free_cash < wallet_balance %}
+                <div class="text-[10px] text-warning font-bold mt-1 flex items-center gap-1 select-none">
+                    <i class="fa-solid fa-lock"></i>
+                    <span>Available to use｜可用額度: RMB {{ free_cash|floatformat:2|intcomma }}</span>
+                </div>
+                {% endif %}
             </div>
         </div>
 

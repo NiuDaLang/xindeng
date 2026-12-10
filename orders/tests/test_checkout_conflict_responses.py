@@ -62,12 +62,17 @@ from __future__ import annotations
 
 import logging
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch, MagicMock
+
+from django.test import TestCase, Client, RequestFactory
 
 import pytest
 from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
+
+from accounts.models import Account, CustomerVoucher
+from carts.models import Cart
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -527,18 +532,6 @@ class TestCompleteZeroDueVoucherValidationErrorHandler:
     def test_validation_error_returns_offer_conflict_without_transaction_id(
         self, client, instant_digital_chain, make_voucher_pool, monkeypatch,
     ):
-        """
-        complete_zero_due_voucher_order is @login_required and settles
-        via voucher balance, so there is no external charge and no
-        capture ID to report. The OFFER_CONFLICT response carries title
-        and text but not transaction_id.
-
-        The voucher pool is seeded so execute_atomic_voucher_deduction
-        succeeds and control reaches the monkeypatched
-        mark_off_perk_at_checkout. Without the pool, the preceding
-        deduction raises ValueError and the test can't reach its
-        subject.
-        """
         from orders import views as orders_views
         from orders.models import Order
         from carts.models import ProformaInvoice
@@ -555,6 +548,19 @@ class TestCompleteZeroDueVoucherValidationErrorHandler:
 
         make_voucher_pool(chain["user"], Decimal("10.00"))
 
+        # 🔒 Event-based lock model: execute_atomic_voucher_deduction
+        # filters on locked_by_session=session_key. force_login rotates
+        # the session key, so the lock must be applied AFTER the login
+        # and with the rotated key. Do not call force_login again after
+        # this point — it would rotate the key again.
+        client.force_login(chain["user"])
+        session_key = client.session.session_key or ""
+        CustomerVoucher.objects.filter(owner=chain["user"]).update(
+            is_locked=True,
+            locked_by_session=session_key,
+            locked_amount=Decimal("10.00"),
+        )
+
         def boom(*args, **kwargs):
             raise ValidationError("Perk max_uses exhausted.")
 
@@ -564,7 +570,8 @@ class TestCompleteZeroDueVoucherValidationErrorHandler:
         session["offer_applied"] = {"offer_code": "SOME-CODE"}
         session.save()
 
-        client.force_login(chain["user"])
+        # ❌ NO second force_login here.
+
         url = reverse("complete_zero_due_voucher_order")
         response = client.post(
             f"{url}?invoice={invoice.proforma_order_number}"
@@ -574,13 +581,11 @@ class TestCompleteZeroDueVoucherValidationErrorHandler:
         payload = response.json()
         assert payload["status"] == "OFFER_CONFLICT"
         assert "title" in payload and "text" in payload
-        # No external charge happened, so no capture ID.
         assert "transaction_id" not in payload
 
         assert not Order.objects.filter(
             order_number=invoice.proforma_order_number
         ).exists()
-
 
 # ──────────────────────────────────────────────────────────────────
 # Bug #4 — insufficient voucher balance misreported as STOCK_CONFLICT
@@ -738,3 +743,308 @@ class TestPlaceOrderVoucherBalanceHandler:
             "VoucherBalanceError on the bank-transfer path should "
             "produce a messages.error + redirect, not a 500."
         )
+
+
+class VoucherLockTakeoverTests(TestCase):
+    """
+    Event-based voucher locks (2026-12-07 redesign).
+
+    Locks are no longer TTL-based. A locked row is excluded from
+    get_cash_voucher_balance forever until one of:
+      * checkout pays and debits the balance (lock cleared by
+        execute_atomic_voucher_deduction), or
+      * the 72h hold expires and check_and_expire_hold restores the
+        balance (lock explicitly cleared in that task), or
+      * another session executes a takeover.
+
+    Fixture note: _make_voucher seeds a live CartItem on the user's
+    cart so apply_voucher's `limit = min(voucher_balance, grand_total)`
+    is non-zero. Without a cart item, grand_total == 0 and every
+    apply attempt short-circuits to the "Input Error" response before
+    any lock acquisition runs — which reads as a lock-logic bug but
+    is really a fixture gap.
+    """
+
+    _cart_item_counter = 0
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = Account.objects.create_user(
+            username="lockuser", email="lock@example.com",
+            receive_newsletter=False, password="x",
+            is_active=True,
+        )
+        from accounts.models import UserProfile
+        UserProfile.objects.get_or_create(user=cls.user)
+
+    def _make_voucher(self, balance="1000.00"):
+        """
+        Create a CustomerVoucher AND seed a live cart item so
+        apply_voucher's grand_total is non-zero. Returns the voucher.
+        """
+        from category.models import Category
+        from store.models import Product, ProductVariation
+        from carts.models import Cart, CartItem
+
+        cart, _ = Cart.objects.get_or_create(user=self.user)
+        if not cart.cartitem_set.filter(is_active=True).exists():
+            type(self)._cart_item_counter += 1
+            n = type(self)._cart_item_counter
+            cat = Category.objects.create(
+                category_name=f"LockTest Cat {n}",
+                slug=f"locktest-cat-{n}",
+                product_format="e-product",
+            )
+            prod = Product.objects.create(
+                product_name=f"LockTest Prod {n}",
+                category=cat,
+                is_digital=True,
+                digital_fulfillment_type="INSTANT",
+                is_physical=False,
+                is_voucher=False,
+                is_active=True,
+                status="Published",
+            )
+            variation = ProductVariation.objects.create(
+                product=prod,
+                price=Decimal("2000.00"),
+                stock=10,
+                is_available=True,
+            )
+            CartItem.objects.create(
+                cart=cart,
+                user=self.user,
+                product_variation=variation,
+                quantity=1,
+                is_active=True,
+            )
+
+        return CustomerVoucher.objects.create(
+            value=Decimal(balance), balance=Decimal(balance),
+            purchaser_email=self.user.email, owner=self.user,
+            is_claimed=True, claimed_date=timezone.now(),
+            registered_email=self.user.email,
+        )
+
+    def _apply(self, client, amount):
+        cart, _ = Cart.objects.get_or_create(user=self.user)
+        client.force_login(self.user)
+        return client.post(
+            reverse("apply_voucher"),
+            {"voucher_amount": str(amount)},
+            HTTP_HX_REQUEST="true",
+        )
+
+    # ── 1. Conflict trigger ─────────────────────────────────────────
+    def test_apply_voucher_detects_lock_conflict(self):
+        self._make_voucher("1000.00")
+
+        client_a = Client()
+        resp_a = self._apply(client_a, 500)
+        self.assertEqual(resp_a.status_code, 200)
+        self.assertNotIn(
+            "voucherLockConflict", resp_a.get("HX-Trigger") or "",
+            f"Session A should have applied successfully. "
+            f"trigger={resp_a.get('HX-Trigger')!r}",
+        )
+        # Sanity: A actually holds the lock
+        self.assertEqual(
+            CustomerVoucher.objects.filter(
+                is_locked=True,
+                locked_by_session=client_a.session.session_key,
+            ).count(),
+            1,
+            "Session A did not acquire the expected lock — "
+            "the fixture's grand_total is still zero.",
+        )
+
+        client_b = Client()
+        resp_b = self._apply(client_b, 500)
+        self.assertEqual(resp_b.status_code, 200)
+        trigger = resp_b.get("HX-Trigger") or ""
+        self.assertIn("voucherLockConflict", trigger)
+
+        import json as _json
+        payload = _json.loads(trigger)["voucherLockConflict"]
+        # Under the locked_amount model, `locked` reports what the other
+        # session actually committed, not the row's full balance. Session A
+        # committed ¥500 out of a ¥1000 wallet, so the SWAL correctly says
+        # "another cart holds ¥500" — not "¥1000". This is the fix for the
+        # walkthrough bug where the SWAL reported ¥800 for a ¥50 commit.
+        self.assertEqual(Decimal(payload["locked"]), Decimal("500.00"))
+        self.assertEqual(Decimal(payload["requested"]), Decimal("500.00"))
+        self.assertEqual(Decimal(payload["available"]), Decimal("500.00"))
+        self.assertEqual(Decimal(payload["total_funds"]), Decimal("1000.00"))
+
+    # ── 2. Takeover endpoint ────────────────────────────────────────
+    def test_force_takeover_voucher_reassigns_lock(self):
+        self._make_voucher("1000.00")
+
+        client_a = Client()
+        self._apply(client_a, 500)
+        self.assertEqual(
+            CustomerVoucher.objects.filter(
+                is_locked=True,
+                locked_by_session=client_a.session.session_key,
+            ).count(),
+            1,
+        )
+
+        client_b = Client()
+        self._apply(client_b, 500)  # conflict triggered; no lock acquired
+
+        resp = client_b.post(
+            reverse("force_takeover_voucher"),
+            {"voucher_amount": "500.00"},
+            HTTP_HX_REQUEST="true",
+        )
+        self.assertEqual(resp.status_code, 200)
+
+        self.assertEqual(
+            CustomerVoucher.objects.filter(
+                is_locked=True,
+                locked_by_session=client_b.session.session_key,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            CustomerVoucher.objects.filter(
+                is_locked=True,
+                locked_by_session=client_a.session.session_key,
+            ).count(),
+            0,
+        )
+
+    # ── 3. checkout() POST rejects a stolen lock ────────────────────
+    def test_checkout_rejects_if_voucher_stolen(self):
+        from unittest.mock import patch
+        from carts.views import checkout as checkout_view
+        from carts.forms import ProformaInvoiceForm
+
+        self._make_voucher("1000.00")
+
+        client_a = Client()
+        self._apply(client_a, 500)
+
+        client_b = Client()
+        self._apply(client_b, 500)
+        client_b.post(
+            reverse("force_takeover_voucher"),
+            {"voucher_amount": "500.00"},
+            HTTP_HX_REQUEST="true",
+        )
+
+        # A now POSTs to checkout. The voucher-lock guard sits inside
+        # the `if proforma_invoice_form.is_valid():` branch, so we
+        # patch is_valid() and cleaned_data to skip form validation.
+        # The test's subject is the guard, not ProformaInvoiceForm.
+        session_a = client_a.session
+        session_a.save()
+
+        rf = RequestFactory()
+        request = rf.post(reverse("checkout"), {}, HTTP_HX_REQUEST="true")
+        request.user = self.user
+        request.session = session_a
+        request.COOKIES = {"user_currency": "HKD"}
+
+        # 🔒 RequestFactory bypasses MessageMiddleware. Attach a minimal
+        # storage backend so messages.warning() inside checkout() does
+        # not raise MessageFailure. The guard fires before any render,
+        # so an in-memory list is sufficient.
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        request._messages = FallbackStorage(request)
+
+        cleaned = {
+            "email": self.user.email,
+            "recipient_first_name": "",
+            "recipient_last_name": "",
+            "recipient_mobile_area": "",
+            "recipient_mobile_number": "",
+            "address_line_1": "",
+            "address_line_2": "",
+            "city": "",
+            "state_province_region": "",
+            "country": "HK",
+            "postal_code": "",
+            "recipient_email": "",
+            "gift_message": "",
+            "delivery_note": "",
+            "do_not_send_invoice": False,
+            "destination_tax_id": "",
+            "google_place_id": "",
+            "latitude": None,
+            "longitude": None,
+            "is_verified_by_google": False,
+            "save_to_address_book": False,
+        }
+
+        with patch.object(ProformaInvoiceForm, "is_valid", return_value=True), \
+             patch.object(
+                 ProformaInvoiceForm, "cleaned_data",
+                 new_callable=lambda: cleaned,
+                 create=True,
+             ):
+            response = checkout_view(request)
+
+        # Two independent guards now refuse a stolen lock:
+        #  1. The GET-side guard (added for the walkthrough fix) fires
+        #     first and returns HX-Redirect (200) or redirect (302).
+        #  2. The POST-side guard fires inside proforma_invoice_form.is_valid()
+        #     and returns HX-Trigger with "Voucher Lock Lost".
+        # Either refusal is correct — the test asserts that refusal
+        # happened, not which guard produced it.
+        trigger = response.get("HX-Trigger") or ""
+        hx_redirect = response.get("HX-Redirect") or ""
+        is_302 = response.status_code in (301, 302)
+
+        refused = (
+            "Voucher Lock Lost" in trigger
+            or hx_redirect == "/carts/cart/"
+            or is_302
+        )
+        self.assertTrue(
+            refused,
+            f"Expected checkout() to refuse after takeover. "
+            f"Got status={response.status_code}, "
+            f"HX-Trigger={trigger!r}, HX-Redirect={hx_redirect!r}",
+        )
+
+        self.assertNotIn("applied_voucher", session_a)
+
+    # ── 4. Hold-expiry unlock ───────────────────────────────────────
+    def test_bank_hold_expiry_unlocks_vouchers(self):
+        from orders.tasks import check_and_expire_hold
+        from orders.models import Order, OrderVoucherUsage
+        from carts.models import ProformaInvoice
+
+        voucher = self._make_voucher("1000.00")
+        voucher.balance = Decimal("400.00")
+        voucher.is_locked = True
+        voucher.locked_at = timezone.now()
+        voucher.locked_by_session = "bank-hold-session"
+        voucher.save()
+
+        order = Order.objects.create(
+            user=self.user, order_number="TST-HOLD-1",
+            email=self.user.email,
+            voucher_applied=Decimal("600.00"),
+            total_due=Decimal("0.00"),
+            is_ordered=False,
+            order_status="Hold_Pending",
+        )
+        OrderVoucherUsage.objects.create(
+            order=order, voucher=voucher, amount_deducted=Decimal("600.00"),
+        )
+        ProformaInvoice.objects.create(
+            proforma_order_number="TST-HOLD-1", user=self.user,
+            payment_method="BANK_TRANSFER", is_ordered=True,
+            order_settled=False, voucher_applied=Decimal("600.00"),
+        )
+
+        check_and_expire_hold(order.id)
+
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.balance, Decimal("1000.00"))
+        self.assertFalse(voucher.is_locked)
+        self.assertIsNone(voucher.locked_at)
+        self.assertIsNone(voucher.locked_by_session)

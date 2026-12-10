@@ -696,7 +696,28 @@ def dashboard(request, subpage):
     # 2. Wallet balance
     wallet_balance = get_total_wallet_funds(request)
     free_cash = get_cash_voucher_balance(request)
-    pending_holds_total = get_cash_voucher_pending_holds_total(request)
+
+    # 1. Bank-transfer pending: money debited, awaiting settlement.
+    pending_proforma_holds = get_cash_voucher_pending_holds_total(request)
+
+    # 2. Cart locks: money still in the wallet, held by an active session.
+    active_cart_locks = CustomerVoucher.objects.filter(
+        owner=request.user,
+        locked_amount__gt=0,
+    ).aggregate(total=Sum('locked_amount'))['total'] or Decimal('0.00')
+
+    # Dashboard display state for the wallet card. The three states are
+    # mutually exclusive at render time; computing here keeps the template
+    # branch-free and handles the combined case (both a bank hold and a
+    # cart lock) as its own state instead of silently hiding one.
+    if pending_proforma_holds <= 0 and active_cart_locks <= 0:
+        wallet_lock_state = "NONE"
+    elif active_cart_locks > 0 and pending_proforma_holds > 0:
+        wallet_lock_state = "BOTH"
+    elif active_cart_locks > 0:
+        wallet_lock_state = "CART"
+    else:
+        wallet_lock_state = "BANK"
 
     # 3. Pull dynamic unread communications counts.
     # Two independent channels; do not sum them here — the sidebar,
@@ -722,7 +743,9 @@ def dashboard(request, subpage):
         "total_items_purchased": total_items_purchased,
         "wallet_balance": wallet_balance,
         "free_cash": free_cash,
-        "pending_holds_total": pending_holds_total,
+        "pending_proforma_holds": pending_proforma_holds,
+        "active_cart_locks": active_cart_locks,
+        "wallet_lock_state": wallet_lock_state,
         "unread_count": unread_count,
         "unread_artisan_count": unread_artisan_count,
         "total_unread_messages": total_unread_messages,
@@ -1023,6 +1046,11 @@ def dashboard(request, subpage):
         context.update({
             "page_title": subpage_title,
             "ledger_history": ledger_history,
+            # free_cash = total wallet minus any active lock (cart, hold,
+            # or in-flight checkout). When it diverges from wallet_balance
+            # the template renders a lock notice, so the user knows why
+            # their balance is not fully spendable.
+            "free_cash": get_cash_voucher_balance(request),
         })
 
     # wishlist

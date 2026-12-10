@@ -9,7 +9,7 @@ from core.currency import (
     foreign_symbol,
     foreign_format,
 )
-from core.policies import RATE_LOCK_HOURS, VOUCHER_LOCK_MINUTES, PERK_LOCK_MINUTES
+from core.policies import RATE_LOCK_HOURS, PERK_LOCK_MINUTES
 from accounts.models import Address, CustomerVoucher, Perk, CustomerVoucher, UserPerk
 from .models import ShippingCharge, CartItem
 from store.models import ProductVariation
@@ -569,88 +569,45 @@ def get_row_oob(row_id, label_en, label_zh, id_local, id_foreign, amount=0.00, a
 
 
 def get_cash_voucher_detailed_balance(request):
-    """
-    Calculates true unallocated voucher funds remaining in a user's wallet,
-    safely subtracting both active session locks and pending bank transfer holds.
-    """
     if not request.user.is_authenticated:
-        return {"true_available_balance": Decimal('0.00'), "total_wallet_funds": Decimal('0.00'), "pending_holds_total": Decimal('0.00')}
+        return {
+            "true_available_balance": Decimal('0.00'),
+            "total_wallet_funds": Decimal('0.00'),
+            "pending_holds_total": Decimal('0.00'),
+        }
 
-    # 💡 FIX: Safely read the session key string. If it doesn't exist yet, 
-    # fall back to an empty string to prevent recursive database row writes.
     current_session_key = request.session.session_key or ""
-    fifteen_minutes_ago = timezone.now() - timezone.timedelta(minutes=VOUCHER_LOCK_MINUTES)
 
-    # 1. Calculate the raw pool of available vouchers in their wallet
-    # Two figures computed here, and they serve different purposes:
-    #
-    # total_wallet_funds — total money in the account, regardless of
-    #   locks. This is what "your wallet has ¥X" should mean. Row-level
-    #   lock state is not money leaving the account; it is a soft
-    #   reservation by a session.
-    #
-    # true_available_balance — the portion not currently held by an
-    #   active reservation. Excludes rows locked by ANY session
-    #   (including the caller's own, unless the caller's session is
-    #   doing a live re-apply in the same request — see the note below).
-    #
-    # The commit-4b-final voucher fix requires the caller's own locks
-    # to be excluded from true_available_balance. Otherwise the
-    # remaining-balance badge (computed as voucher_balance -
-    # user_input in apply_voucher) and the true-available figure
-    # diverge: apply ¥50, badge shows ¥800, but get_cash_voucher_balance
-    # still returns ¥850 for the same session.
-    #
-    # Consequence for the re-apply path: apply_voucher calls this
-    # function *before* locking (to check `limit`), so at that moment
-    # the caller's prior locks are still active from an earlier apply.
-    # If we exclude the caller's own locks unconditionally, the
-    # `voucher_balance` returned during a re-apply will be ¥800, not
-    # ¥850 — which is the correct value for "what can I apply next?"
-    # because the ¥50 is already committed. See apply_voucher for the
-    # pre-check that uses voucher_balance as the *new* apply limit.
-    #
-    # TL;DR: exclude ALL active locks from true_available_balance,
-    # including the caller's own. total_wallet_funds is the
-    # unaffected-by-locks figure.
     all_vouchers = CustomerVoucher.objects.filter(
         owner=request.user,
         is_used=False,
         balance__gt=0,
     )
-    total_wallet_funds = all_vouchers.aggregate(total=Sum('balance'))['total'] or Decimal('0.00')
-
-    uncommitted_vouchers = all_vouchers.filter(
-        Q(is_locked=False) | Q(locked_at__lt=fifteen_minutes_ago)
-    )
-    true_available_balance = (
-        uncommitted_vouchers.aggregate(total=Sum('balance'))['total']
+    total_wallet_funds = (
+        all_vouchers.aggregate(total=Sum('balance'))['total']
         or Decimal('0.00')
     )
 
-    # 2. 🔒 THE DOUBLE-SPEND SHIELD: Look for any unpaid bank transfer holds
-    # that are still within their active 72-hour expiration window
+    # Available = total wallet minus the sum of locked_amount across
+    # ALL rows, regardless of session. Under the locked_amount model,
+    # is_locked is a legacy coarse flag — the amount is authoritative.
+    total_locked = (
+        all_vouchers.aggregate(total=Sum('locked_amount'))['total']
+        or Decimal('0.00')
+    )
+    true_available_balance = max(total_wallet_funds - total_locked, Decimal('0.00'))
+
     pending_holds_total = ProformaInvoice.objects.filter(
         user=request.user,
         is_ordered=True,
         payment_method="BANK_TRANSFER",
         inventory_hold_expiry__gt=timezone.now(),
-        order_settled=False, # Enforce this flag on your proforma or order links
-        voucher_applied__gt=0
+        order_settled=False,
+        voucher_applied__gt=0,
     ).aggregate(total_allocated=Sum('voucher_applied'))['total_allocated'] or Decimal('0.00')
 
-    # 3. True available balance is total funds minus pending commitments
-    # The voucher rows are ALREADY debited at bank-transfer hold time
-    # (see place_order -> execute_atomic_voucher_deduction). So the
-    # remaining wallet funds already reflect any active holds; subtracting
-    # pending_holds_total again would double-count them.
-    #
-    # pending_holds_total is now purely informational — it tells the UI
-    # how much of the member's historical wallet value is currently tied
-    # up in unconfirmed holds. It is NOT subtracted from the balance.
-
     return {
-        "true_available_balance": max(true_available_balance, Decimal('0.00')),
+        "true_available_balance": true_available_balance,
         "total_wallet_funds": total_wallet_funds,
         "pending_holds_total": pending_holds_total,
     }
@@ -720,40 +677,13 @@ def update_applied_voucher(request, cart):
         return ""
 
 
-def _lock_vouchers_for_session(user, session_key, amount_to_lock, existing_lock_ttl_minutes=None):
-    """
-    Lock CustomerVoucher rows for the session until `amount_to_lock` is
-    covered (FIFO by created_date). Shared between apply_voucher and
-    checkout so the two paths use exactly the same mechanism.
-
-    Returns (locked_rows, total_locked) where total_locked is the
-    Decimal sum of balances newly locked by this call. If
-    existing_lock_ttl_minutes is passed, rows already locked by this
-    session whose TTL is still fresh are counted toward the target
-    (so a re-apply at checkout does not unlock and re-lock — which
-    would reset the clock). If None, every call is a fresh lock.
-
-    Rows already locked by other sessions within TTL are NOT touched
-    (they are not in the query result).
-
-    Callers must be inside a transaction.atomic() — this issues
-    select_for_update().
-    """
+def _lock_vouchers_for_session(user, session_key, amount_to_lock):
     from accounts.models import CustomerVoucher
-    from core.policies import VOUCHER_LOCK_MINUTES
-    from django.db.models import Q
+    from django.db.models import F
 
-    ttl = existing_lock_ttl_minutes if existing_lock_ttl_minutes is not None else VOUCHER_LOCK_MINUTES
-    fifteen_minutes_ago = timezone.now() - timezone.timedelta(minutes=ttl)
-
+    # Only rows with free balance are candidates.
     candidates = CustomerVoucher.objects.select_for_update().filter(
-        owner=user,
-        is_used=False,
-        balance__gt=0,
-    ).filter(
-        Q(is_locked=False)
-        | Q(locked_at__lt=fifteen_minutes_ago)
-        | Q(locked_by_session=session_key)
+        owner=user, is_used=False, balance__gt=F('locked_amount'),
     ).order_by('created_date')
 
     locked = []
@@ -764,20 +694,21 @@ def _lock_vouchers_for_session(user, session_key, amount_to_lock, existing_lock_
     for voucher in candidates:
         if remaining <= 0:
             break
-        # Skip rows this session already locked within TTL — they count
-        # toward the target without resetting the clock.
-        if voucher.is_locked and voucher.locked_by_session == session_key \
-                and voucher.locked_at and voucher.locked_at >= fifteen_minutes_ago:
-            total_locked += voucher.balance
-            remaining -= voucher.balance
-            locked.append(voucher)
+        # Skip if locked by another session (Single-Session enforcement)
+        if voucher.locked_amount > 0 and voucher.locked_by_session != session_key:
             continue
+            
+        free_on_row = voucher.balance - voucher.locked_amount
+        take = min(free_on_row, remaining)
+        
         voucher.is_locked = True
         voucher.locked_at = now
         voucher.locked_by_session = session_key
-        voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session'])
-        total_locked += voucher.balance
-        remaining -= voucher.balance
+        voucher.locked_amount += take
+        voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session', 'locked_amount'])
+        
+        total_locked += take
+        remaining -= take
         locked.append(voucher)
 
     return locked, total_locked
@@ -793,9 +724,12 @@ def _unlock_vouchers_for_session(user, session_key):
     from accounts.models import CustomerVoucher
 
     CustomerVoucher.objects.filter(
-        owner=user, is_locked=True, locked_by_session=session_key,
-    ).update(is_locked=False, locked_at=None, locked_by_session=None)
-
+        owner=user, locked_by_session=session_key,
+    ).update(
+        is_locked=False, locked_at=None, locked_by_session=None,
+        locked_amount=Decimal('0.00'),
+    )
+    
 
 def refresh_applied_voucher_lock(request, cart):
     """
@@ -806,6 +740,15 @@ def refresh_applied_voucher_lock(request, cart):
     If the session has no applied voucher, ensures no session-locks
     remain (idempotent unlock — do not wipe locks held by *other*
     sessions).
+
+    NOTE: re-locking on every cart landing resets `locked_at` on rows
+    this session already holds. Under the event-based lock model the
+    lock duration is indefinite, so the reset is cosmetic, not a
+    correctness issue — but it makes the admin's "when did the user
+    commit to this amount?" view inaccurate. To preserve the timestamp,
+    this function should only *acquire new* locks when the session has
+    none, not re-lock on every landing. That is a follow-up; the
+    current behavior is safe (no double-spend risk) but noisy.
     """
     if not request.user.is_authenticated:
         return
@@ -817,15 +760,22 @@ def refresh_applied_voucher_lock(request, cart):
     amount = Decimal(str(applied.get("applied_voucher_amount", "0")).replace(",", ""))
 
     if amount <= 0:
-        # No applied voucher — ensure this session is not holding locks.
         _unlock_vouchers_for_session(request.user, session_key)
         return
-
+    print("refresh_applied_voucher_lock called. Amount:", amount)
     with transaction.atomic():
-        _lock_vouchers_for_session(
+        _unlock_vouchers_for_session(request.user, session_key)
+        locked_rows, total_locked = _lock_vouchers_for_session(
             request.user, session_key, amount,
-            existing_lock_ttl_minutes=None,  # always fresh on cart-landing refresh
         )
+
+        # 💡 FIX: If we couldn't lock the full amount (because another
+        # session took it), wipe the session's applied voucher.
+        if total_locked < amount - Decimal('0.01'):
+            request.session.pop("applied_voucher", None)
+            request.session.modified = True
+            _unlock_vouchers_for_session(request.user, session_key)
+            return
 
 
 def get_grand_total_before_voucher(request, cart):

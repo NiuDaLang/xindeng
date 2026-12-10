@@ -420,7 +420,8 @@ def capture_paypal_order(request):
                     voucher_to_spend = Decimal(str(voucher_session.get("applied_voucher_amount", "0")))
 
                     if voucher_to_spend > 0:
-                        voucher_changes = execute_atomic_voucher_deduction(request.user, voucher_to_spend)
+                        session_key = request.session.session_key or ""
+                        voucher_changes = execute_atomic_voucher_deduction(request.user, session_key, voucher_to_spend)
                         for change in voucher_changes:
                             OrderVoucherUsage.objects.create(
                                 order=order,

@@ -1081,7 +1081,7 @@ def reverse_perk_usage_at_cancellation(order_instance):
     return f"Successfully decremented global counter for code {code_clean}."
 
 
-def execute_atomic_voucher_deduction(user, session_input_amount):
+def execute_atomic_voucher_deduction(user, session_key, session_input_amount):
     """
     Locks and drains user cash voucher profiles oldest-to-newest inside a transaction block.
     Returns the usage metrics mapping list necessary for OrderVoucherUsage creation loops.
@@ -1094,7 +1094,8 @@ def execute_atomic_voucher_deduction(user, session_input_amount):
     # Row-lock available claimed vouchers using select_for_update()
     vouchers = CustomerVoucher.objects.select_for_update().filter(
         owner=user, 
-        is_claimed=True, 
+        is_locked=True,
+        locked_by_session=session_key,
         is_used=False, 
         balance__gt=0
     ).order_by('created_date')

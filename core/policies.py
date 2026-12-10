@@ -9,11 +9,16 @@ unchanged from the literals they replace; the extraction is pure.
 See the 2026-11-06 handoff section "policy constants" for the
 reasoning on each window.
 
-Voucher and perk locks are named separately on purpose. They happen to
-share a 15-minute value today, but they govern different resources
-(CustomerVoucher rows vs UserPerk rows), are written by different views,
-and a future policy change to one should not silently change the other.
-Naming them the same constant would invite exactly that drift.
+Perk locks (UserPerk) are TTL-based — a stale perk lock is a UX
+inconvenience, not a fund-safety hazard, because the perk row is
+cheap to re-acquire.
+
+Voucher locks (CustomerVoucher) are EVENT-based, not TTL-based. A
+voucher row stays locked until the order is paid (where the balance
+is debited and the lock cleared) or the bank hold expires at 72h
+(where check_and_expire_hold restores the balance and clears the
+lock). There is no VOUCHER_LOCK_MINUTES constant anymore. See
+carts.utils._lock_vouchers_for_session and the 2026-12-07 design.
 """
 
 # Session-pinned display-rate validity. Every page that shows a foreign
@@ -41,16 +46,13 @@ DOWNLOAD_TOKEN_CUSTOM_HOURS = 8760  # 365 days
 # (Order.evaluate_cancellation_details) refuses.
 EPRODUCT_CANCEL_WINDOW_DAYS = 7
 
-# Row-lock window for CustomerVoucher rows held by an active checkout
-# session. Set in carts.views.checkout (lock acquisition) and
-# carts.views.cart (stale-lock self-healing release). Stale locks past
-# this window are reclaimable by another session.
-VOUCHER_LOCK_MINUTES = 15
-
 # Row-lock window for UserPerk rows held by an active checkout session.
 # Same shape as VOUCHER_LOCK_MINUTES, different resource. Both are
 # written and released together in the same checkout transaction, but
 # they govern independent tables and must stay independently tunable.
+# (Perk locks still use a short TTL — they are cheap to re-acquire and
+# a stale perk lock is not a fund-safety hazard. Voucher locks are
+# event-based, not TTL-based; see carts.utils._lock_vouchers_for_session.)
 PERK_LOCK_MINUTES = 15
 
 # Default min-spend basis for a new Perk created via the admin form.
@@ -70,8 +72,7 @@ PERK_DEFAULT_MIN_SPEND_BASIS = 'PARTICIPATING'
 # Named separately from PERK_ANNIVERSARY_WINDOW_DAYS on purpose: the two
 # happen to share a value today, but a policy change to one (e.g. giving
 # mail-only anniversary perks a longer grace period) should not silently
-# change the birthday window. Same reasoning as VOUCHER_LOCK_MINUTES
-# vs PERK_LOCK_MINUTES.
+# change the birthday window. 
 BIRTHDAY_WINDOW_DAYS = 7
 
 # Mail-only anniversary perk window. Same two-sided semantics as the

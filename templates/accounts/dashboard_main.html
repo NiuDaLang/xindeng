@@ -65,26 +65,24 @@
             
             <!-- Bottom Segment: Dynamic 72-Hour Double-Spend Protection Status Tracker -->
             <div class="absolute left-0 bottom-0 w-full px-4 pb-1">
-                {% if pending_holds_total and pending_holds_total > 0 %}
-                    <div class="border-t border-dashed border-base-200 flex items-center justify-between text-[10px] font-sans text-base-content/60 animate-fade-in">
-                        <div class="flex items-center gap-1.5 truncate">
-                            <span class="relative flex h-1.5 w-1.5 flex-shrink-0">
-                                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-warning opacity-75"></span>
-                                <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-warning"></span>
-                            </span>
-                            <span class="truncate opacity-80" title="Held for pending transfers｜待轉帳鎖定金額">
-                                Pending Holds｜未結匯款鎖定
-                            </span>
+                <div class="border-t border-{% if wallet_lock_state == 'NONE' %}transparent text-base-content/30{% else %}dashed border-base-200 text-base-content/60{% endif %} flex items-center justify-between text-[10px] font-sans select-none">
+                    {% if wallet_lock_state == "NONE" %}
+                        <div class="flex items-center justify-between text-[10px] text-base-content/40 mt-0.5">
+                            <span>Available｜可用</span>
+                            <span class="font-mono font-bold">¥{{ free_cash|floatformat:2|intcomma }}</span>
                         </div>
-                        <span class="font-mono font-bold text-warning whitespace-nowrap bg-warning/10 px-1.5 py-0.5 rounded">
-                            ¥{{ pending_holds_total|floatformat:2|intcomma }}
+                    {% elif wallet_lock_state == "BANK" %}
+                        <span class="text-warning">Awaiting transfer clearance｜待轉帳核銷: ¥{{ pending_proforma_holds|floatformat:2|intcomma }}</span>
+                    {% elif wallet_lock_state == "CART" %}
+                        <span class="text-warning">Locked in cart｜購物車鎖定: ¥{{ active_cart_locks|floatformat:2|intcomma }}</span>
+                    {% elif wallet_lock_state == "BOTH" %}
+                        <span class="text-warning">
+                            Held｜鎖定:
+                            transfer ¥{{ pending_proforma_holds|floatformat:2|intcomma }}
+                            + cart ¥{{ active_cart_locks|floatformat:2|intcomma }}
                         </span>
-                    </div>
-                {% else %}
-                    <div class="border-t border-transparent flex items-center justify-between text-[10px] text-base-content/30 select-none">
-                        <span>No pending holds｜暫無鎖定額度</span>
-                    </div>
-                {% endif %}
+                    {% endif %}
+                </div>
             </div>
         </div>
 

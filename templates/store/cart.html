@@ -35,7 +35,6 @@
                     {{ bread_crumb_3|default:"購物車｜Cart" }}
                 </span>
             </div>
-            
         </div>
     </div>
      
@@ -101,6 +100,9 @@
         </div>
         {% endif %}
 
+        <!-- alerts -->
+        {% include 'includes/alerts.html' %}
+
         <!-- details -->
         <div id="cart-page-container" class="w-full space-y-8 mt-6">
             
@@ -159,6 +161,19 @@
 </div>     
 
 <script>
+window.addEventListener("pageshow", function(event) {
+    // Close any open dialogs (Safari bfcache can leave dialogs open)
+    document.querySelectorAll('dialog').forEach(d => {
+        try { d.close(); } catch(e) {}
+    });
+    // Close any lingering Swal
+    if (window.Swal && Swal.isVisible && Swal.isVisible()) {
+        Swal.close();
+    }
+    if (event.persisted) {
+        window.location.reload();
+    }
+});
 (function() {
     document.addEventListener('htmx:oobErrorNoTarget', function(evt) {
         console.group("%c🚨 HTMX Out-of-Band Swap Failed!", "color: white; background: #e11d48; font-size: 12px; padding: 4px; border-radius: 4px;");

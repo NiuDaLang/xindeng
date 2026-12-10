@@ -818,6 +818,8 @@ class CustomerVoucher(models.Model):
     id                          = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     value                       = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(0)])
     balance                     = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(0)], default=0.0)
+    # 🌟 NEW FIELD: Tracks exactly how much of this row is held by an active cart.
+    locked_amount               = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(0)], default=Decimal('0.00'))
     purchaser_email             = models.EmailField()
     registered_email            = models.EmailField(null=True, blank=True)
     owner                       = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="vouchers")

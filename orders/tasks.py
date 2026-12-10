@@ -204,7 +204,7 @@ def check_and_expire_hold(order_id):
 
                 # ── STEP C: PINPOINT VOUCHER BALANCE REVERSALS ───────────────────
                 if order.voucher_applied > 0:
-                    from orders.utils import _record_voucher_ledger # Local import to avoid circularity
+                    from orders.utils import _record_voucher_ledger
                     usages = OrderVoucherUsage.objects.filter(order=order)
                     for usage in usages:
                         voucher = CustomerVoucher.objects.select_for_update().get(id=usage.voucher.id)
@@ -212,7 +212,18 @@ def check_and_expire_hold(order_id):
                         if voucher.is_used:
                             voucher.is_used = False
                             voucher.used_date = None
-                        voucher.save(update_fields=['balance', 'is_used', 'used_date'])
+                        # Locks are event-based; the hold expiry is the
+                        # event that frees the funds. Clear the lock
+                        # explicitly here, or the restored balance is
+                        # invisible to get_cash_voucher_detailed_balance
+                        # forever.
+                        voucher.is_locked = False
+                        voucher.locked_at = None
+                        voucher.locked_by_session = None
+                        voucher.save(update_fields=[
+                            'balance', 'is_used', 'used_date',
+                            'is_locked', 'locked_at', 'locked_by_session',
+                        ])
                         
                         # 🌟 NEW: Write the ledger entry
                         _record_voucher_ledger(
