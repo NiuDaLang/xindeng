@@ -38,7 +38,8 @@ from .models import Order, Payment, OrderProduct, OrderVoucherUsage
 from store.models import DigitalDownloadToken
 from .utils import (
     get_paypal_items, fmt, mark_off_perk_at_checkout, 
-    execute_atomic_voucher_deduction, VoucherBalanceError, _record_voucher_ledger
+    execute_atomic_voucher_deduction, VoucherBalanceError, _record_voucher_ledger,
+    VoucherDriftError, assert_session_voucher_drift_free
 )
 
 import json
@@ -417,9 +418,26 @@ def capture_paypal_order(request):
                         
                     # Process voucher deductions instantly if applied to cart session
                     voucher_session = request.session.get("applied_voucher", {})
-                    voucher_to_spend = Decimal(str(voucher_session.get("applied_voucher_amount", "0")))
+                    voucher_to_spend = Decimal(
+                        str(voucher_session.get("applied_voucher_amount", "0")).replace(",", "")
+                    )
 
+                    # ── Backlog 65 unit 3: voucher-drift refusal ──
+                    # The session's applied_voucher_amount must agree with the proforma
+                    # this capture is being applied to, AND this session must still hold
+                    # the CustomerVoucher locks that back that amount. If either drifts,
+                    # another cart superseded this one (or the proforma was rewritten)
+                    # between checkout and capture, and we must not charge against a
+                    # stale figure. See VoucherDriftError's docstring for the
+                    # distinction from VoucherBalanceError, which fires later if the
+                    # amount is merely too high for the current balance.
                     if voucher_to_spend > 0:
+                        assert_session_voucher_drift_free(
+                            request.user,
+                            request.session.session_key or "",
+                            voucher_to_spend,
+                            Decimal(str(proforma_order.voucher_applied)),
+                        )
                         session_key = request.session.session_key or ""
                         voucher_changes = execute_atomic_voucher_deduction(request.user, session_key, voucher_to_spend)
                         for change in voucher_changes:
@@ -657,6 +675,34 @@ def capture_paypal_order(request):
                         "finalise the order or issue a partial refund.<br>"
                         "您的付款已成功處理，但此訂單套用的現金券餘額已不足。"
                         "我們的客服團隊將盡快與您聯繫，以完成訂單或辦理部分退款。"
+                        "<br><br>"
+                        f"<b>Transaction ID｜交易編號：</b> "
+                        f"<code>{transaction_id}</code>"
+                    ),
+                }, status=200)
+
+            except VoucherDriftError as drift_err:
+                # Another cart superseded this one between checkout and capture,
+                # or the proforma was rewritten. The transaction rolled back —
+                # no Order row, no Payment row — but PayPal has already charged.
+                # Report the capture ID so support can trace and refund.
+                logger.warning(
+                    "PayPal capture: VOUCHER_DRIFT_CONFLICT for invoice %s. "
+                    "Capture %s. Error: %s",
+                    proforma_invoice_number, transaction_id, drift_err,
+                )
+                return JsonResponse({
+                    "status": "VOUCHER_DRIFT_CONFLICT",
+                    "transaction_id": transaction_id,
+                    "title": "Cart Superseded｜購物車已被取代",
+                    "text": (
+                        "Your payment was processed successfully, but the voucher "
+                        "amount on this order is no longer valid — another cart "
+                        "has claimed the voucher balance. Our support team will "
+                        "contact you to finalise the order or issue a refund.<br>"
+                        "您的付款已成功處理，但此訂單的現金券金額已失效——"
+                        "另一個購物車已佔用該現金券餘額。我們的客服團隊將盡快"
+                        "與您聯繫，以完成訂單或辦理退款。"
                         "<br><br>"
                         f"<b>Transaction ID｜交易編號：</b> "
                         f"<code>{transaction_id}</code>"

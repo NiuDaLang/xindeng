@@ -2638,7 +2638,12 @@ def checkout(request):
                     )
                     return redirect("cart")
 
-                true_allowed_balance = get_cash_voucher_balance(request)
+                # Same reasoning as place_order()'s Guard 2: get_cash_voucher_balance()
+                # subtracts this session's own lock, so comparing target_voucher_lock
+                # against it directly fires on every voucher-applied checkout. Add the
+                # session's own lock back in so the guard asks "does the wallet, minus
+                # OTHER sessions' locks, still cover the requested amount?".
+                true_allowed_balance = get_cash_voucher_balance(request) + current_session_lock_total
 
                 if target_voucher_lock > true_allowed_balance:
                     # 🛑 BLOCK FRAUD: The user is trying to double-spend funds held by a pending order!

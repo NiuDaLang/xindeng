@@ -536,7 +536,9 @@ async function executeZeroDueVoucherFulfillment() {
         if (result.status === "SUCCESS") {
             Swal.close();
             window.location.href = `/orders/order_complete/?order_number=${result.order_number}&transaction_id=${result.transaction_id}`;
-        } else if (result.status === "OFFER_CONFLICT" || result.status === "VOUCHER_BALANCE_CONFLICT") {
+        } else if (result.status === "OFFER_CONFLICT"
+           || result.status === "VOUCHER_BALANCE_CONFLICT"
+           || result.status === "VOUCHER_DRIFT_CONFLICT") {
             // The backend rejected the transaction before any charge — no
             // external gateway involved on this path. The response carries
             // a structured title/text. Close the loading Swal and dispatch

@@ -15,6 +15,7 @@ from .utils import (
     mark_off_perk_at_checkout, execute_atomic_voucher_deduction, 
     reverse_perk_usage_at_cancellation, VoucherBalanceError,
     snapshot_line_commission, allocate_platform_perk, _record_voucher_ledger,
+    VoucherDriftError, assert_session_voucher_drift_free
 )
 from django.utils import timezone
 from django.contrib import messages
@@ -45,7 +46,6 @@ import json
 import decimal
 import logging
 
-# Import your explicit celery tasks directly
 from .tasks import check_and_expire_hold, send_bank_hold_confirmation_email_task
 
 logger = logging.getLogger(__name__)
@@ -774,17 +774,25 @@ def complete_zero_due_voucher_order(request):
                 if variation.stock < item.quantity:
                     raise ValueError(f"Race condition stock failure caught for {variation}")
 
-            # 3. Process voucher deductions instantly if applied to cart session (Page 2 Mismatch Fix)
+            # 3. Process voucher deductions instantly if applied to cart session.
+            # Unit 3: the old "failsafe" that substituted the proforma's
+            # voucher_applied when the session was empty is removed — that
+            # substitution masks exactly the drift this guard is meant to
+            # catch (session was cleared or rotated between checkout and
+            # capture, so the proforma's figure is no longer backed by locks).
             voucher_session = request.session.get("applied_voucher", {})
-            voucher_to_spend = Decimal(str(voucher_session.get("applied_voucher_amount", "0")))
-            
-            # Failsafe check: If session cache failed or cleared early, read directly from proforma
-            if voucher_to_spend == 0 and proforma_order.voucher_applied > 0:
-                voucher_to_spend = proforma_order.voucher_applied
+            voucher_to_spend = Decimal(
+                str(voucher_session.get("applied_voucher_amount", "0")).replace(",", "")
+            )
 
             voucher_changes = []
             if voucher_to_spend > 0:
-                # 🌟 THIS IS THE CRITICAL LINE THAT DECRIMENTS YOUR WALLET LEDGERS ATOMICALLY
+                assert_session_voucher_drift_free(
+                    request.user,
+                    request.session.session_key or "",
+                    voucher_to_spend,
+                    Decimal(str(proforma_order.voucher_applied)),
+                )
                 session_key = request.session.session_key or ""
                 voucher_changes = execute_atomic_voucher_deduction(request.user, session_key, voucher_to_spend)
 
@@ -991,6 +999,28 @@ def complete_zero_due_voucher_order(request):
                 "您的現金券餘額已不足以支付此訂單。"
                 "這通常是因為同一帳戶的另一個結帳視窗同時使用了該餘額。"
                 "請檢查您的錢包後重試。"
+            ),
+        }, status=200)
+
+    except VoucherDriftError as drift_err:
+        # The session's voucher figure no longer agrees with the proforma,
+        # or this session no longer holds the locks. No external charge
+        # happens on this path, so no transaction_id — the customer can
+        # safely return to cart and re-apply.
+        logger.warning(
+            "Zero-due voucher checkout: VOUCHER_DRIFT_CONFLICT for "
+            "invoice %s. Error: %s",
+            proforma_invoice_number, drift_err,
+        )
+        return JsonResponse({
+            "status": "VOUCHER_DRIFT_CONFLICT",
+            "title": "Cart Superseded｜購物車已被取代",
+            "text": (
+                "The voucher amount on this order is no longer valid — "
+                "another cart has claimed the voucher balance. Please "
+                "return to your cart and re-apply the voucher.<br>"
+                "此訂單的現金券金額已失效——另一個購物車已佔用該現金券"
+                "餘額。請返回購物車並重新套用現金券。"
             ),
         }, status=200)
 

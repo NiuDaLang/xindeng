@@ -20,7 +20,7 @@ from django.contrib import messages
 from django.contrib.humanize.templatetags.humanize import intcomma
 from accounts.models import CustomerVoucher, VoucherLedger
 from store.models import DigitalDownloadToken
-from django.db.models import F
+from django.db.models import F, Sum
 
 # reportlab
 from reportlab.lib import colors
@@ -63,6 +63,67 @@ class VoucherBalanceError(Exception):
     response shapes this feeds.
     """
     pass
+
+
+class VoucherDriftError(Exception):
+    """
+    Raised when the session's applied_voucher_amount no longer agrees
+    with the ProformaInvoice it is about to be captured against, or
+    when this session no longer holds the CustomerVoucher locks that
+    back that amount.
+
+    Distinct from VoucherBalanceError:
+      - VoucherBalanceError -> the wallet cannot cover the requested
+                               deduction (insufficient funds; the
+                               customer is genuinely short).
+      - VoucherDriftError   -> the amount the customer *thinks* is
+                               applied no longer matches reality;
+                               another cart superseded this one, or
+                               the proforma was rewritten. The charge
+                               must not proceed.
+
+    Both are caught in capture_paypal_order and
+    complete_zero_due_voucher_order and reported as structured JSON
+    with (where applicable) the PayPal capture ID, because PayPal has
+    already charged by the time either fires on the PayPal path.
+    """
+    pass
+
+
+def assert_session_voucher_drift_free(
+    user, session_key, session_amount, proforma_voucher_amount,
+):
+    """
+    Raise VoucherDriftError if the session's applied_voucher_amount no
+    longer agrees with the ProformaInvoice it is about to be captured
+    against, or if this session no longer holds the CustomerVoucher
+    locks that back that amount.
+
+    Called by capture_paypal_order and complete_zero_due_voucher_order
+    before execute_atomic_voucher_deduction. Not called by place_order,
+    which already inlines an equivalent check in its POST pipeline
+    (see the target_voucher_lock / current_session_lock_total block).
+
+    No-op when session_amount <= 0.
+    """
+    if session_amount <= 0:
+        return
+    if abs(session_amount - proforma_voucher_amount) > Decimal('0.01'):
+        raise VoucherDriftError(
+            f"session applied_voucher_amount={session_amount} "
+            f"!= proforma voucher_applied={proforma_voucher_amount}"
+        )
+    held = (
+        CustomerVoucher.objects.filter(
+            owner=user, locked_by_session=session_key, locked_amount__gt=0,
+        ).aggregate(total=Sum('locked_amount'))['total']
+        or Decimal('0.00')
+    )
+    if held < session_amount - Decimal('0.01'):
+        raise VoucherDriftError(
+            f"session holds {held} in CustomerVoucher locks, "
+            f"but session claims {session_amount} applied"
+        )
 
 
 def get_current_rate(base_currency_code="CNY", target_currency_code="HKD"):

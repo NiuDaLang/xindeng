@@ -591,20 +591,30 @@ class TestCompleteZeroDueVoucherValidationErrorHandler:
 # Bug #4 — insufficient voucher balance misreported as STOCK_CONFLICT
 # ──────────────────────────────────────────────────────────────────
 
-class TestZeroDueVoucherBalanceConflict:
+class TestZeroDueVoucherDriftAndBalanceConflicts:
+    """
+    Two distinct failure modes on the zero-due voucher path, both
+    must NOT be reported as STOCK_CONFLICT:
 
-    def test_insufficient_voucher_balance_is_not_reported_as_stock_conflict(
+      * VOUCHER_DRIFT_CONFLICT   — the session's figure no longer
+                                    matches what this session actually
+                                    holds in locks. Fires first, from
+                                    assert_session_voucher_drift_free.
+      * VOUCHER_BALANCE_CONFLICT — the session DOES hold the locks,
+                                    but a row's balance dropped below
+                                    locked_amount between lock and
+                                    capture. Fires later, from
+                                    execute_atomic_voucher_deduction.
+    """
+
+    def test_no_locks_held_is_reported_as_voucher_drift_conflict(
         self, client, instant_digital_chain,
     ):
         """
-        When the user's voucher balance can't cover the total,
-        execute_atomic_voucher_deduction raises ValueError. The
-        existing handler labels this STOCK_CONFLICT — which tells the
-        customer "an item ran out of stock" for a failure that has
-        nothing to do with stock.
-
-        Asserts the desired VOUCHER_BALANCE_CONFLICT response shape.
-        Fails against the current backend; commit 2 delivers the fix.
+        Session and proforma both claim 10.00, but the user holds no
+        CustomerVoucher locks. The drift guard fires before
+        execute_atomic_voucher_deduction — the customer is told their
+        cart was superseded, not that their wallet is short.
         """
         from carts.models import ProformaInvoice
         from orders.models import Order
@@ -612,8 +622,6 @@ class TestZeroDueVoucherBalanceConflict:
         chain = instant_digital_chain(quantity=1)
         invoice = chain["invoice"]
 
-        # Point the invoice at zero due and a voucher_applied the user
-        # cannot actually cover — no CustomerVoucher rows are created.
         ProformaInvoice.objects.filter(pk=invoice.pk).update(
             total_due=Decimal("0.00"),
             total_due_foreign=Decimal("0.00"),
@@ -622,6 +630,75 @@ class TestZeroDueVoucherBalanceConflict:
         invoice.refresh_from_db()
 
         client.force_login(chain["user"])
+        session = client.session
+        session["applied_voucher"] = {"applied_voucher_amount": "10.00"}
+        session.save()
+
+        url = reverse("complete_zero_due_voucher_order")
+        response = client.post(
+            f"{url}?invoice={invoice.proforma_order_number}"
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "VOUCHER_DRIFT_CONFLICT"
+        assert "title" in payload and "text" in payload
+        assert "transaction_id" not in payload
+
+        assert not Order.objects.filter(
+            order_number=invoice.proforma_order_number
+        ).exists()
+
+    def test_locked_row_balance_below_lock_is_reported_as_balance_conflict(
+        self, client, instant_digital_chain,
+    ):
+        """
+        Session holds a lock of 10.00, but the underlying row's balance
+        is only 5.00 (e.g. another process reduced it between lock and
+        capture). The drift guard passes — the row IS locked by this
+        session — but execute_atomic_voucher_deduction raises
+        VoucherBalanceError because the locked balance can't cover the
+        requested amount.
+
+        Asserts VOUCHER_BALANCE_CONFLICT, not STOCK_CONFLICT.
+        """
+        from carts.models import ProformaInvoice
+        from orders.models import Order
+
+        chain = instant_digital_chain(quantity=1)
+        invoice = chain["invoice"]
+
+        ProformaInvoice.objects.filter(pk=invoice.pk).update(
+            total_due=Decimal("0.00"),
+            total_due_foreign=Decimal("0.00"),
+            voucher_applied=Decimal("10.00"),
+        )
+        invoice.refresh_from_db()
+
+        client.force_login(chain["user"])
+        session_key = client.session.session_key or ""
+
+        # Plant a lock of 10.00 on a row whose balance is only 5.00.
+        # update() bypasses save()'s constraints, which is what we want
+        # — a locked_amount > balance state is what triggers
+        # VoucherBalanceError rather than the drift guard.
+        CustomerVoucher.objects.create(
+            owner=chain["user"],
+            value=Decimal("5.00"),
+            balance=Decimal("5.00"),
+            purchaser_email=chain["user"].email,
+            registered_email=chain["user"].email,
+            is_claimed=True,
+            is_used=False,
+            is_locked=True,
+            locked_by_session=session_key,
+            locked_amount=Decimal("10.00"),
+        )
+
+        session = client.session
+        session["applied_voucher"] = {"applied_voucher_amount": "10.00"}
+        session.save()
+
         url = reverse("complete_zero_due_voucher_order")
         response = client.post(
             f"{url}?invoice={invoice.proforma_order_number}"
@@ -630,15 +707,12 @@ class TestZeroDueVoucherBalanceConflict:
         assert response.status_code == 200
         payload = response.json()
         assert payload["status"] == "VOUCHER_BALANCE_CONFLICT", (
-            "Insufficient voucher balance must not be reported as "
-            "STOCK_CONFLICT. The customer-facing message for a stock "
-            "shortage tells them to check product availability; the "
-            "message for a voucher shortfall must tell them to check "
-            "their wallet."
+            "A locked row whose balance dropped below locked_amount "
+            "must surface as VOUCHER_BALANCE_CONFLICT, not "
+            "STOCK_CONFLICT."
         )
         assert "title" in payload and "text" in payload
 
-        # The Order was not created — the atomic block rolled back.
         assert not Order.objects.filter(
             order_number=invoice.proforma_order_number
         ).exists()
@@ -654,19 +728,27 @@ class TestCapturePaypalVoucherBalanceHandler:
         on the PayPal capture path must produce a 200
         VOUCHER_BALANCE_CONFLICT carrying the capture ID, not a 500.
 
-        The failure mode: a voucher-applied cart reaches capture after
-        the balance was consumed between apply_voucher and the capture
-        call. execute_atomic_voucher_deduction raises VoucherBalanceError.
-        VoucherBalanceError inherits directly from Exception (not
-        ValueError, not ValidationError), so without a specific clause
-        it falls through to the generic `except Exception` and returns
-        500 — after PayPal has already charged.
+        Post-Unit-3 note: the drift guard now runs BEFORE
+        execute_atomic_voucher_deduction. For the test to reach the
+        balance path, the proforma must agree with the session, and the
+        session must hold CustomerVoucher locks. The original test left
+        both mismatched (proforma=0.00, session=10.00, no locks), which
+        now correctly raises VoucherDriftError before the monkeypatched
+        deduction runs.
         """
         from orders import paypal
         from orders.models import Order
+        from carts.models import ProformaInvoice
 
         chain = instant_digital_chain(quantity=1)
         invoice = chain["invoice"]
+
+        # Make the proforma agree with the session's 10.00 voucher figure.
+        ProformaInvoice.objects.filter(pk=invoice.pk).update(
+            voucher_applied=Decimal("10.00"),
+            applied_voucher_amount_foreign=Decimal("10.00"),
+        )
+        invoice.refresh_from_db()
 
         def boom(*args, **kwargs):
             from orders.utils import VoucherBalanceError
@@ -676,13 +758,28 @@ class TestCapturePaypalVoucherBalanceHandler:
             paypal, "execute_atomic_voucher_deduction", boom
         )
 
-        # The voucher path is entered only when the session carries a
-        # non-zero applied_voucher_amount.
+        # force_login once, then read the session key, then lock the rows
+        # with that key. Gotcha 121.
+        client.force_login(chain["user"])
+        session_key = client.session.session_key or ""
+
+        CustomerVoucher.objects.create(
+            owner=chain["user"],
+            value=Decimal("10.00"),
+            balance=Decimal("10.00"),
+            purchaser_email=chain["user"].email,
+            registered_email=chain["user"].email,
+            is_claimed=True,
+            is_used=False,
+            is_locked=True,
+            locked_by_session=session_key,
+            locked_amount=Decimal("10.00"),
+        )
+
         session = client.session
         session["applied_voucher"] = {"applied_voucher_amount": "10.00"}
         session.save()
 
-        client.force_login(chain["user"])
         url = reverse("capture_paypal_order")
         response = client.post(
             f"{url}?paypal_order_id=PAYPAL-ORDER-ID-0001"
@@ -1048,3 +1145,279 @@ class VoucherLockTakeoverTests(TestCase):
         self.assertFalse(voucher.is_locked)
         self.assertIsNone(voucher.locked_at)
         self.assertIsNone(voucher.locked_by_session)
+
+
+# ──────────────────────────────────────────────────────────────────
+# Backlog 65 unit 3 — voucher-drift refusal
+# ──────────────────────────────────────────────────────────────────
+
+class TestCapturePaypalVoucherDriftRefusal:
+    """
+    The session's applied_voucher_amount must agree with the
+    proforma's voucher_applied AND this session must hold the
+    CustomerVoucher locks that back it. Either disagreement means
+    another cart superseded this one (or the proforma was rewritten)
+    between checkout and capture, and the capture must refuse.
+
+    Fixture note: force_login is called exactly once, then the session
+    key is read, then CustomerVoucher rows are locked with that key.
+    Gotcha 121 — a second force_login would cycle the key and
+    invalidate the lock this test depends on.
+    """
+
+    def _setup(self, client, instant_digital_chain, make_voucher_pool,
+               *, session_amount, proforma_amount,
+               lock_owner="self"):
+        chain = instant_digital_chain(quantity=1)
+        invoice = chain["invoice"]
+        from carts.models import ProformaInvoice
+
+        ProformaInvoice.objects.filter(pk=invoice.pk).update(
+            total_due=Decimal("0.00"),
+            total_due_foreign=Decimal("0.00"),
+            voucher_applied=proforma_amount,
+            applied_voucher_amount_foreign=proforma_amount,
+        )
+        invoice.refresh_from_db()
+
+        make_voucher_pool(chain["user"], Decimal("10.00"))
+
+        client.force_login(chain["user"])
+        session_key = client.session.session_key or ""
+
+        lock_key = session_key if lock_owner == "self" else "other-session-key"
+        CustomerVoucher.objects.filter(owner=chain["user"]).update(
+            is_locked=True,
+            locked_by_session=lock_key,
+            locked_amount=Decimal("10.00"),
+        )
+
+        session = client.session
+        session["applied_voucher"] = {
+            "applied_voucher_amount": str(session_amount),
+        }
+        session.save()
+        return chain, invoice
+
+    def test_session_figure_drifts_from_proforma(
+        self, client, instant_digital_chain, make_voucher_pool, mock_capture,
+    ):
+        chain, invoice = self._setup(
+            client, instant_digital_chain, make_voucher_pool,
+            session_amount=Decimal("10.00"),
+            proforma_amount=Decimal("0.00"),
+        )
+        url = reverse("capture_paypal_order")
+        response = client.post(
+            f"{url}?paypal_order_id=PAYPAL-ORDER-ID-0001"
+            f"&invoice={invoice.proforma_order_number}"
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "VOUCHER_DRIFT_CONFLICT"
+        assert payload["transaction_id"] == "PAYPAL-CAPTURE-ID-0001"
+        assert "title" in payload and "text" in payload
+
+        from orders.models import Order, Payment
+        assert not Order.objects.filter(
+            order_number=invoice.proforma_order_number
+        ).exists()
+        assert not Payment.objects.filter(
+            order_id="PAYPAL-ORDER-ID-0001"
+        ).exists()
+        # No debit happened.
+        for v in CustomerVoucher.objects.filter(owner=chain["user"]):
+            assert v.balance == Decimal("10.00")
+
+    def test_session_locks_were_taken_over(
+        self, client, instant_digital_chain, make_voucher_pool, mock_capture,
+    ):
+        chain, invoice = self._setup(
+            client, instant_digital_chain, make_voucher_pool,
+            session_amount=Decimal("10.00"),
+            proforma_amount=Decimal("10.00"),
+            lock_owner="other",
+        )
+        url = reverse("capture_paypal_order")
+        response = client.post(
+            f"{url}?paypal_order_id=PAYPAL-ORDER-ID-0001"
+            f"&invoice={invoice.proforma_order_number}"
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "VOUCHER_DRIFT_CONFLICT"
+        assert payload["transaction_id"] == "PAYPAL-CAPTURE-ID-0001"
+
+        from orders.models import Order
+        assert not Order.objects.filter(
+            order_number=invoice.proforma_order_number
+        ).exists()
+        for v in CustomerVoucher.objects.filter(owner=chain["user"]):
+            assert v.balance == Decimal("10.00")
+
+
+class TestCompleteZeroDueVoucherDriftRefusal:
+    """
+    Same two drift scenarios on the zero-due path. No transaction_id
+    is present in the response — no external charge happens here.
+    """
+
+    def _setup(self, client, instant_digital_chain, make_voucher_pool,
+               *, session_amount, proforma_amount,
+               lock_owner="self"):
+        chain = instant_digital_chain(quantity=1)
+        invoice = chain["invoice"]
+        from carts.models import ProformaInvoice
+
+        ProformaInvoice.objects.filter(pk=invoice.pk).update(
+            total_due=Decimal("0.00"),
+            total_due_foreign=Decimal("0.00"),
+            voucher_applied=proforma_amount,
+            applied_voucher_amount_foreign=proforma_amount,
+        )
+        invoice.refresh_from_db()
+
+        make_voucher_pool(chain["user"], Decimal("10.00"))
+
+        client.force_login(chain["user"])
+        session_key = client.session.session_key or ""
+
+        lock_key = session_key if lock_owner == "self" else "other-session-key"
+        CustomerVoucher.objects.filter(owner=chain["user"]).update(
+            is_locked=True,
+            locked_by_session=lock_key,
+            locked_amount=Decimal("10.00"),
+        )
+
+        session = client.session
+        session["applied_voucher"] = {
+            "applied_voucher_amount": str(session_amount),
+        }
+        session.save()
+        return chain, invoice
+
+    def test_session_figure_drifts_from_proforma(
+        self, client, instant_digital_chain, make_voucher_pool,
+    ):
+        chain, invoice = self._setup(
+            client, instant_digital_chain, make_voucher_pool,
+            session_amount=Decimal("10.00"),
+            proforma_amount=Decimal("0.00"),
+        )
+        url = reverse("complete_zero_due_voucher_order")
+        response = client.post(f"{url}?invoice={invoice.proforma_order_number}")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "VOUCHER_DRIFT_CONFLICT"
+        assert "transaction_id" not in payload
+        assert "title" in payload and "text" in payload
+
+        from orders.models import Order
+        assert not Order.objects.filter(
+            order_number=invoice.proforma_order_number
+        ).exists()
+        for v in CustomerVoucher.objects.filter(owner=chain["user"]):
+            assert v.balance == Decimal("10.00")
+
+    def test_session_locks_were_taken_over(
+        self, client, instant_digital_chain, make_voucher_pool,
+    ):
+        chain, invoice = self._setup(
+            client, instant_digital_chain, make_voucher_pool,
+            session_amount=Decimal("10.00"),
+            proforma_amount=Decimal("10.00"),
+            lock_owner="other",
+        )
+        url = reverse("complete_zero_due_voucher_order")
+        response = client.post(f"{url}?invoice={invoice.proforma_order_number}")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "VOUCHER_DRIFT_CONFLICT"
+
+        from orders.models import Order
+        assert not Order.objects.filter(
+            order_number=invoice.proforma_order_number
+        ).exists()
+        for v in CustomerVoucher.objects.filter(owner=chain["user"]):
+            assert v.balance == Decimal("10.00")
+
+
+class TestCheckoutGuard2BalanceRead:
+    """
+    Regression test for the Guard 2 bug: get_cash_voucher_balance()
+    subtracts the session's OWN lock, so the old
+    `target_voucher_lock > get_cash_voucher_balance(request)` check
+    fired on every voucher-applied checkout. Asserts that a checkout
+    POST with the full wallet committed to this session's own lock
+    does NOT bounce to cart via the "Insufficient Funds" message.
+    """
+
+    def test_checkout_post_does_not_bounce_when_session_holds_full_lock(
+        self, client, instant_digital_chain, make_voucher_pool,
+    ):
+        from unittest.mock import patch
+        from carts.views import checkout as checkout_view
+        from carts.forms import ProformaInvoiceForm
+
+        chain = instant_digital_chain(quantity=1)
+        invoice = chain["invoice"]
+        make_voucher_pool(chain["user"], Decimal("10.00"))
+
+        client.force_login(chain["user"])
+        session_key = client.session.session_key or ""
+        CustomerVoucher.objects.filter(owner=chain["user"]).update(
+            is_locked=True,
+            locked_by_session=session_key,
+            locked_amount=Decimal("10.00"),
+        )
+
+        # Put a 10.00 voucher on the session. Wallet has 10.00, session
+        # holds 10.00 in its own lock. Under the old Guard 2,
+        # get_cash_voucher_balance() returns 0 (10 - 10), and 10 > 0
+        # bounces. Under the fix, it returns 10 (0 + 10), and 10 > 10
+        # is false — no bounce.
+        session = client.session
+        session["applied_voucher"] = {"applied_voucher_amount": "10.00"}
+        session.save()
+
+        # Post the checkout form with just enough to pass the form
+        # validator. We don't care about the resulting redirect target;
+        # we care that it is NOT /carts/cart/ with the "Insufficient
+        # Funds" message.
+        response = client.post(
+            reverse("checkout"),
+            {
+                "email": chain["user"].email,
+                "recipient_first_name": "",
+                "recipient_last_name": "",
+                "recipient_mobile_area": "",
+                "recipient_mobile_number": "",
+                "address_line_1": "",
+                "address_line_2": "",
+                "city": "",
+                "state_province_region": "",
+                "country": "HK",
+                "postal_code": "",
+                "recipient_email": "",
+                "gift_message": "",
+                "delivery_note": "",
+                "do_not_send_invoice": False,
+                "destination_tax_id": "",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+        # The bug's signature is an HTMX response whose HX-Trigger
+        # contains "Insufficient Funds". The fix means that specific
+        # trigger is absent.
+        trigger = response.get("HX-Trigger") or ""
+        assert "Insufficient Funds" not in trigger, (
+            "checkout() POST bounced with 'Insufficient Funds' even "
+            "though this session holds the full voucher amount in "
+            "its own lock. This is the Guard 2 bug — "
+            "get_cash_voucher_balance() subtracts this session's own "
+            "lock, so target_voucher_lock > get_cash_voucher_balance() "
+            "is always true when the session holds the full amount. "
+            "The fix adds current_session_lock_total back in."
+        )
+        # And the session must not have been wiped by the bounce.
+        assert "applied_voucher" in client.session
