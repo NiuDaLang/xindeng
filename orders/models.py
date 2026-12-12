@@ -634,27 +634,21 @@ class OrderVoucherUsage(models.Model):
 
 @receiver(post_save, sender=OrderProduct)
 def auto_recalculate_order_fulfillment_state(sender, instance, created, **kwargs):
-    """
-    🌟 CHRONO STATUS SYNC TRIGGER
-    Fires automatically whenever an individual OrderProduct line item is modified.
-    Forces the parent Order to re-evaluate and upgrade its global status choice natively.
-    """
-    # Verify that this row is actually bound to a valid parent transaction record
-    if instance.order:
-        parent_order = instance.order
-        
-        # # Trigger your model's status engine to re-run its checks
-        # parent_order.update_fulfillment_status()
-        
-        # # Save the updated status string value firmly to the disk drive
-        # parent_order.save(update_fields=['order_status'])
-        # print(f"⚡ SIGNAL SYNC: Recalculated status for Order #{parent_order.order_number} to: {parent_order.order_status}")
+    if not instance.order:
+        return
+    parent_order = instance.order
 
-        if parent_order:
-            # 🌟 FIXED: The underlying model update_fulfillment_status() method 
-            # was already fixed to use `.items`, but make sure it matches!
-            parent_order.update_fulfillment_status()
-            parent_order.save(update_fields=['order_status'])
+    # Hold_Pending orders are in an unpaid state. The fulfillment engine
+    # must not touch them: it would downgrade 'Hold_Pending' to 'Processing'
+    # on the very OrderProduct creates that place_order itself emits, which
+    # leaves a just-created bank-hold order showing "Processing" in the admin.
+    # See the 2026-12-12 walkthrough for the observed admin symptom.
+    if not parent_order.is_ordered and parent_order.order_status == 'Hold_Pending':
+        return
+
+    parent_order.update_fulfillment_status()
+    parent_order.save(update_fields=['order_status'])
+
 
 class OrderInquiry(models.Model):
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name='inquiries')

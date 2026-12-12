@@ -63,6 +63,38 @@ def place_order(request, proforma_invoice_no):
         if proforma_invoice.is_ordered:
             return redirect(f"/orders/order_complete/?order_number={proforma_invoice_no}&method=bank")
 
+        # ── NEW: Validate applied voucher against DB ──
+        # If another session silently recovered A's lock via the
+        # abandonment flow, A's session may still show "¥50 applied"
+        # even though the lock now belongs to B. refresh_applied_voucher_lock
+        # re-acquires (or wipes) to bring the session into agreement with the
+        # DB. Without this, A lands on the Place Order page with a stale
+        # "¥50 applied", and only discovers the loss at payment time.
+        if request.user.is_authenticated and proforma_invoice.cart:
+            from carts.utils import refresh_applied_voucher_lock
+            _voucher_before = Decimal(
+                str(request.session.get("applied_voucher", {})
+                    .get("applied_voucher_amount", "0")).replace(",", "")
+            )
+            refresh_applied_voucher_lock(request, proforma_invoice.cart)
+            _voucher_after = Decimal(
+                str(request.session.get("applied_voucher", {})
+                    .get("applied_voucher_amount", "0")).replace(",", "")
+            )
+            if _voucher_before > 0 and _voucher_after == 0:
+                msg = (
+                    "Your voucher was released because another cart claimed "
+                    "the balance. Please reapply.｜您的現金券已被另一個購物車"
+                    "佔用，請重新套用。"
+                )
+                if request.headers.get("HX-Request"):
+                    response = HttpResponse("", status=200)
+                    response["HX-Redirect"] = "/carts/cart/"
+                    messages.warning(request, msg)
+                    return response
+                messages.warning(request, msg)
+                return redirect("cart")
+
         # ─────────────────────────────────────────────────────────────
         # 🔄 SELF-HEAL: ProformaInvoice currency drift
         # ─────────────────────────────────────────────────────────────
@@ -148,6 +180,22 @@ def place_order(request, proforma_invoice_no):
         # -------------------------------------------------------------
         if request.method == "POST":
             action_method = request.POST.get("payment_method")
+            # Finalized-cart bounce (Scope 2). A's session cannot place
+            # an order against a cart that B already finalized — the
+            # cart items are gone and the proforma is stale. Bounce back
+            # to the cart view, whose own finalized check will issue a
+            # fresh cart and SWAL.
+            _po_cart = proforma_invoice.cart
+            if (
+                _po_cart
+                and _po_cart.finalized_at is not None
+                and _po_cart.finalized_by_session != request.session.session_key
+            ):
+                if request.headers.get("HX-Request"):
+                    response = HttpResponse("", status=200)
+                    response["HX-Redirect"] = "/carts/cart/"
+                    return response
+                return redirect("cart")
             if action_method == "BANK_TRANSFER":
                 # ── Currency gate: bank transfer is only offered for HKD/CNY ──
                 # The template already restricts the option, but this is a
@@ -305,6 +353,17 @@ def place_order(request, proforma_invoice_no):
                         invoice.is_ordered = True
                         invoice.save()
 
+                        # Finalize the cart so any other session sees
+                        # it as checked out and is bounced.
+                        if invoice.cart is not None:
+                            invoice.cart.finalized_at = timezone.now()
+                            invoice.cart.finalized_by_session = (
+                                request.session.session_key or ""
+                            )
+                            invoice.cart.save(update_fields=[
+                                'finalized_at', 'finalized_by_session',
+                            ])
+
                         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
                         ip = x_forwarded_for.split(',')[0].strip() if x_forwarded_for else request.META.get('REMOTE_ADDR')
 
@@ -359,6 +418,21 @@ def place_order(request, proforma_invoice_no):
                                 "order_status": "Hold_Pending"
                             }
                         )
+
+                        # Ensure the Order is in the correct bank-hold state
+                        # regardless of whether get_or_create found an existing
+                        # row. A prior PayPal attempt on the same order_number
+                        # may have left the row in `New` or `Processing`;
+                        # the bank-transfer path must reset it to Hold_Pending
+                        # so the fulfillment signal's guard fires correctly
+                        # on subsequent OrderProduct creation, and so the
+                        # order_complete page renders the hold countdown.
+                        order.is_ordered = False
+                        order.order_status = "Hold_Pending"
+                        order.inventory_hold_expiry = expiry_time
+                        order.save(update_fields=[
+                            "is_ordered", "order_status", "inventory_hold_expiry",
+                        ])
 
                         # 🎯 4. LOG DEDUCTION ENTRIES FOR POTENTIAL CANCELLATION REFUNDS
                         for change in voucher_changes:
@@ -885,6 +959,15 @@ def complete_zero_due_voucher_order(request):
             order.is_ordered = True
             order.ordered_at = timezone.now()
             order.save()
+
+            if active_cart is not None:
+                active_cart.finalized_at = timezone.now()
+                active_cart.finalized_by_session = (
+                    request.session.session_key or ""
+                )
+                active_cart.save(update_fields=[
+                    'finalized_at', 'finalized_by_session',
+                ])
 
             # Relocate items securely over to structural OrderProduct tables
             for item in cart_items:

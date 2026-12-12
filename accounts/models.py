@@ -837,8 +837,15 @@ class CustomerVoucher(models.Model):
     pin_expiry                  = models.DateTimeField(null=True, blank=True)
     failed_pin_attempts         = models.PositiveSmallIntegerField(default=0)
     is_locked                   = models.BooleanField(default=False)       
-    locked_at                   = models.DateTimeField(null=True, blank=True)
-    locked_by_session           = models.CharField(max_length=255, null=True, blank=True)
+    locked_by_session           = models.CharField(max_length=100, blank=True, null=True)
+    locked_at                   = models.DateTimeField(blank=True, null=True)
+    # Activity marker for the lock-holder. Refreshed on every lock
+    # write (apply_voucher, refresh_applied_voucher_lock,
+    # capture_paypal_order, place_order). A lock whose last_touched_at
+    # is older than ABANDONED_LOCK_MINUTES is considered abandoned by
+    # any other session and may be silently recovered. See
+    # carts.views.apply_voucher's abandonment branch.
+    last_touched_at             = models.DateTimeField(blank=True, null=True)
 
     expiry_date                 = models.DateTimeField(null=True, blank=True)
 

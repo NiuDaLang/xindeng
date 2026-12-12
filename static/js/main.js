@@ -1064,8 +1064,7 @@ async function renderPayPalComponents(clientToken) {
                 }
             },
             onCancel(data) { 
-                console.log("Payment cancelled:", data); 
-                // Optional: Gentle Toast alert for cancellations
+                console.log("Payment cancelled:", data);
                 Swal.fire({
                     icon: 'info',
                     title: 'Cancelled｜已取消',
@@ -1079,10 +1078,8 @@ async function renderPayPalComponents(clientToken) {
                     showConfirmButton: false
                 });
             },
-            onError(error) { 
-                console.error("PayPal system encounter exception error:", error); 
-                
-                // 🎯 FIX: Elegant SWAL replacement handling unexpected gateway failures
+            onError(error) {
+                console.error("PayPal system encounter exception error:", error);
                 Swal.fire({
                     icon: 'error',
                     title: 'Payment Exception｜支付遭遇異常',
@@ -1519,7 +1516,11 @@ document.body.addEventListener('triggerLoginPrompt', function(evt) {
     }
 });
 
-// ── Voucher takeover flow ──
+// ── Voucher lock conflict (informational only) ──
+// The takeover flow was removed 2026-12-12. A lock can no longer be
+// forcefully stolen. If another session is actively checking out, B
+// is told to wait. If A goes silent for ABANDONED_LOCK_MINUTES, B's
+// apply will silently recover the lock on the next attempt.
 document.addEventListener("voucherLockConflict", function(evt) {
     const data = evt.detail;
     Swal.fire({
@@ -1528,76 +1529,28 @@ document.addEventListener("voucherLockConflict", function(evt) {
             <div class="text-left text-sm space-y-3 py-1 leading-relaxed">
                 <p class="text-neutral-700">
                     Another cart has already applied <strong>CNY ¥${data.locked}</strong>. 
-                    Only <strong>CNY ¥${data.available}</strong> is currently available.
+                    Only <strong>CNY ¥${data.available}</strong> is currently available in this cart.
                 </p>
                 <p class="text-neutral-600">
-                    另一個購物車已套用 <strong>CNY ¥${data.locked}</strong>。目前僅剩 <strong>CNY ¥${data.available}</strong> 可用。
+                    另一個購物車已套用 <strong>CNY ¥${data.locked}</strong>。
+                    本購物車目前僅剩 <strong>CNY ¥${data.available}</strong> 可用。
                 </p>
-                <p class="text-neutral-500 text-xs">
-                    Do you want to cancel that cart's application and apply <strong>CNY ¥${data.requested}</strong> here?<br>
-                    您是否要取消該購物車的套用，並在此套用 <strong>CNY ¥${data.requested}</strong>？
+                <p class="text-neutral-500 text-xs mt-3">
+                    If that checkout is no longer active, the voucher will be released 
+                    automatically after ${data.abandon_minutes} minutes of inactivity, and you 
+                    can apply it here.
+                    <br>
+                    若該結帳已不再活躍，系統將於 ${data.abandon_minutes} 分鐘無操作後自動釋出，
+                    屆時您即可在此套用。
                 </p>
             </div>
         `,
-        icon: 'warning',
-        showCancelButton: true,
-        confirmButtonText: 'Yes, prioritize this cart｜是，優先此購物車',
-        cancelButtonText: 'Cancel｜取消',
-        confirmButtonColor: '#10b981',
-        cancelButtonColor: '#9ca3af',
-    }).then((result) => {
-        if (result.isConfirmed) {
-            takeoverAndApply(data.requested);
-        } else {
-            // The badge is already correct: apply_voucher's conflict
-            // response carries the OOB swap, so HTMX updated it to
-            // `available` before the SWAL fired. No extra work needed
-            // on cancel — the user can now type a smaller amount, and
-            // any further apply attempt that hits the same conflict
-            // will re-fire the SWAL (with the same badge state).
-            document.dispatchEvent(new CustomEvent("voucherLockCancelled", { detail: data }));
-        }
+        icon: 'info',
+        confirmButtonText: 'OK｜確定',
+        confirmButtonColor: '#3085d6',
     });
+    // No confirm branch, no takeoverAndApply, no cancel handler.
 });
-
-document.addEventListener("voucherLockCancelled", function(evt) {
-    const label = document.getElementById('voucher-lock-label');
-    if (label) {
-        label.innerText = 'Locked by another cart｜已被另一個購物車鎖定';
-        label.classList.remove('hidden');
-        label.classList.add('text-warning', 'text-[10px]', 'font-bold');
-    }
-});
-
-function takeoverAndApply(amount) {
-    const csrfToken = window.get_csrf_token();
-    if (!csrfToken) return;
-
-    Swal.fire({
-        title: 'Processing...｜處理中',
-        allowOutsideClick: false,
-        didOpen: () => { Swal.showLoading(); }
-    });
-
-    htmx.ajax('POST', '/carts/force_takeover_voucher/', {
-        values: { voucher_amount: amount },
-        headers: { 'X-CSRFToken': csrfToken },
-        target: 'body',
-        swap: 'none'
-    }).then(() => {
-        Swal.close();
-        // Clear the input field since it's now applied
-        const input = document.getElementById('voucher_input_field');
-        if (input) input.value = '';
-        
-        document.dispatchEvent(new CustomEvent("successMssg", {
-            detail: { title: "Applied", html: "Voucher applied.", icon: "success" }
-        }));
-    }).catch((err) => {
-        console.error(err);
-        Swal.fire('Error', 'Could not apply the voucher.', 'error');
-    });
-}
 
 // SWAL general
 function confirmAction(button, title, html, icon, show_cancel, confirm_btn_color, cancel_btn_color, confirm_btn_text, cancel_btn_text) {

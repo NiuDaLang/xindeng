@@ -568,6 +568,32 @@ def get_row_oob(row_id, label_en, label_zh, id_local, id_foreign, amount=0.00, a
     return render_to_string('store/partials/row_oob_template.html', context).strip().replace("\n", "")
 
 
+def _bank_hold_q(user):
+    """
+    Shared Q for "is this an un-settled bank-transfer hold with
+    vouchers applied?". Used by both the dashboard's
+    pending_holds_total aggregate and the L1 in-flight guard in
+    force_takeover_voucher. The two must agree — if one gains a
+    filter the other lacks, the dashboard and the takeover guard
+    will disagree about whether a hold exists, which is the same
+    class of bug as the balance-vs-locked_amount gotcha.
+
+    inventory_hold_expiry__gt=now is the time bound: a hold past its
+    expiry is no longer in-flight even if check_and_expire_hold has
+    not yet fired. order_settled=False is the explicit close: both
+    process_order_cancellation (Hold_Pending branch) and
+    check_and_expire_hold flip it to True when the hold is closed.
+    """
+    return Q(
+        user=user,
+        is_ordered=True,
+        payment_method="BANK_TRANSFER",
+        inventory_hold_expiry__gt=timezone.now(),
+        order_settled=False,
+        voucher_applied__gt=0,
+    )
+
+
 def get_cash_voucher_detailed_balance(request):
     if not request.user.is_authenticated:
         return {
@@ -598,12 +624,7 @@ def get_cash_voucher_detailed_balance(request):
     true_available_balance = max(total_wallet_funds - total_locked, Decimal('0.00'))
 
     pending_holds_total = ProformaInvoice.objects.filter(
-        user=request.user,
-        is_ordered=True,
-        payment_method="BANK_TRANSFER",
-        inventory_hold_expiry__gt=timezone.now(),
-        order_settled=False,
-        voucher_applied__gt=0,
+        _bank_hold_q(request.user)
     ).aggregate(total_allocated=Sum('voucher_applied'))['total_allocated'] or Decimal('0.00')
 
     return {
@@ -705,8 +726,12 @@ def _lock_vouchers_for_session(user, session_key, amount_to_lock):
         voucher.locked_at = now
         voucher.locked_by_session = session_key
         voucher.locked_amount += take
-        voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session', 'locked_amount'])
-        
+        voucher.last_touched_at = now
+        voucher.save(update_fields=[
+            'is_locked', 'locked_at', 'locked_by_session',
+            'locked_amount', 'last_touched_at',
+        ])
+
         total_locked += take
         remaining -= take
         locked.append(voucher)

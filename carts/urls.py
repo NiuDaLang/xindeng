@@ -23,7 +23,6 @@ urlpatterns = [
 
     path("apply_voucher/", views.apply_voucher, name="apply_voucher"), 
     path("reset_voucher/", views.reset_voucher, name="reset_voucher"),
-    path('force_takeover_voucher/', views.force_takeover_voucher, name='force_takeover_voucher'),
 
     path("update_cart_item_qty/<int:item_id>", views.update_cart_item_qty, name="update_cart_item_qty"), 
     path("add_wish_to_cart/<int:wish_id>", views.add_wish_to_cart, name="add_wish_to_cart"),
@@ -43,7 +42,5 @@ urlpatterns = [
     # Asynchronous HTMX processing endpoint rules
     path('htmx/select-variation/', views.select_variation_htmx, name='select_variation_htmx'),
     path('htmx/add-to-cart/', views.add_to_cart_htmx, name='add_to_cart_htmx'),
-
-
 ]
 

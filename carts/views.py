@@ -10,7 +10,7 @@ from django.shortcuts import get_object_or_404
 from django.contrib.auth.decorators import login_required
 from accounts.data import DESTINATIONS_GLOBAL, DESTINATIONS_GREATER_CHINA, DESTINATIONS_MAINLAND_CHINA, CURRENCIES, CURRENCY_SYMBOL
 from core.currency import foreign_symbol
-from core.policies import RATE_LOCK_HOURS, PERK_LOCK_MINUTES
+from core.policies import RATE_LOCK_HOURS, PERK_LOCK_MINUTES, ABANDONED_LOCK_MINUTES
 from django.db import IntegrityError, transaction
 from datetime import timedelta as _td
 
@@ -41,7 +41,7 @@ from django.template.loader import render_to_string
 from django.contrib.humanize.templatetags.humanize import intcomma
 from django.template.defaultfilters import floatformat
 from accounts.evaluators import PerkEvaluator
-from django.db.models import Sum
+from django.db.models import Sum, Max
 # from .tax import calculate_free_port_tax, calculate_australia_tax, calculate_new_zealand_tax,calculate_singapore_tax,calculate_malaysia_tax,calculate_korea_tax,calculate_japan_tax, calculate_taiwan_tax
 from core.image_utils import safe_image_url
 from django.utils import timezone as _tz
@@ -611,6 +611,58 @@ def cart(request):
     locked_rate = get_or_lock_checkout_rate(request, foreign_currency_code)
 
     is_history_navigation = request.headers.get("HX-History-Restore-Request") == "true"
+
+    # ─────────────────────────────────────────────────────────────
+    # 🚫 CART FINALIZED BOUNCE
+    # ─────────────────────────────────────────────────────────────
+    # A cart can be finalized by any session that completes checkout
+    # (PayPal capture, bank-transfer place_order, or zero-due
+    # voucher). If this session lands on a finalized cart that it
+    # did not itself finalize, treat it as stale: clear session
+    # checkout state, issue a fresh cart, and bounce to the SWAL.
+    #
+    # The finalizing session is allowed through (finalized_by_session
+    # matches) so its own order_complete page and follow-up
+    # navigation are unaffected.
+    if user and user.is_authenticated:
+        _cart_probe = Cart.objects.filter(user=user).first()
+        if (
+            _cart_probe
+            and _cart_probe.finalized_at is not None
+            and _cart_probe.finalized_by_session != request.session.session_key
+        ):
+            # Clear stale checkout state before creating the fresh cart.
+            for _k in (
+                "applied_voucher", "offer_applied", "shipping_data",
+                "cached_checkout_form_data", "active_proforma_id",
+            ):
+                request.session.pop(_k, None)
+            request.session.modified = True
+
+            # Rotate the cart: detach the finalized one from the user
+            # (so it survives as a historical record) and create a
+            # fresh empty cart. Setting user=None on the old cart
+            # frees the OneToOne constraint.
+            _cart_probe.user = None
+            _cart_probe.save(update_fields=["user"])
+            new_cart = Cart.objects.create(
+                cart_id=_cart_id(request), user=user,
+            )
+            request.session["cart_id"] = new_cart.id
+            request.session["show_stale_checkout_alert"] = {
+                "title": "Cart Already Checked Out｜購物車已結帳",
+                "text": (
+                    "This cart was already checked out in another session. "
+                    "Your previous cart items are no longer available, and "
+                    "your voucher has been released. A fresh cart has been "
+                    "prepared for you."
+                    "<br>此購物車已在另一個視窗完成結帳。您先前的購物車商品"
+                    "已不可用，現金券亦已釋出。系統已為您建立一個全新的"
+                    "購物車。"
+                ),
+            }
+            request.session.modified = True
+            return redirect("cart")
 
     # ─────────────────────────────────────────────────────────────
     # 🧹 GLOBAL SESSION WORKSPACE CLEANUP SCRIPT
@@ -1318,38 +1370,70 @@ def apply_voucher(request):
             f"<br>最高抵扣金額為 CNY {max_usable:.2f}。",
         )
 
-    # Single-session rule: if ANY other session holds a lock, every
-    # apply attempt goes through the SWAL gate, regardless of amount.
-    locked_by_other = CustomerVoucher.objects.filter(
+    # Single-session rule with abandonment recovery (2026-12-12).
+    #
+    # If another session holds voucher locks:
+    #   - If that session has been active recently (last_touched_at
+    #     within ABANDONED_LOCK_MINUTES), refuse this apply and ask
+    #     the caller to wait. No confirm button, no takeover.
+    #   - If that session has been silent for ABANDONED_LOCK_MINUTES,
+    #     treat the lock as abandoned: release the other session's
+    #     locks silently and proceed with this session's apply. The
+    #     other session is not notified; if it comes back and tries
+    #     to use the voucher, execute_atomic_voucher_deduction's
+    #     locked_by_session filter and assert_session_voucher_drift_free
+    #     will refuse at capture time.
+    other_locks = CustomerVoucher.objects.filter(
         owner=user, locked_amount__gt=0,
-    ).exclude(locked_by_session=session_key).aggregate(
+    ).exclude(locked_by_session=session_key)
+
+    locked_by_other = other_locks.aggregate(
         total=Sum('locked_amount'),
     )['total'] or Decimal('0.00')
 
     if locked_by_other > 0:
-        # The response body carries the current #voucher-balance OOB, so
-        # the badge is updated to `available` (the correct amount) even
-        # before the SWAL fires. On cancel, the badge is already correct.
-        # On confirm, force_takeover_voucher re-renders the badge with
-        # the taken-over value.
-        badge_html = (
-            f'<span id="voucher-balance" hx-swap-oob="true" '
-            f'class="badge badge-neutral font-mono text-xs px-2.5 py-2.5 '
-            f'rounded-lg border-none tracking-wide shrink-0">'
-            f'CNY {intcomma(f"{available:.2f}")}'
-            f'</span>'
+        most_recent_other_activity = other_locks.aggregate(
+            latest=Max('last_touched_at'),
+        )['latest']
+        cutoff = timezone.now() - _td(minutes=ABANDONED_LOCK_MINUTES)
+        is_abandoned = (
+            most_recent_other_activity is None
+            or most_recent_other_activity < cutoff
         )
-        response = HttpResponse(badge_html, status=200)
-        response['HX-Trigger'] = json.dumps({
-            "voucherLockConflict": {
-                "available": str(available),
-                "locked": str(locked_by_other),
-                "requested": str(user_input),
-                "total_funds": str(total_funds),
-            }
-        })
-        return response
-    # No conflict: this session is (or will be) the sole lock-holder.
+
+        if not is_abandoned:
+            # Informational SWAL only. No takeover. The badge OOB
+            # carries the current `available` so the caller's UI
+            # reflects the correct balance before the SWAL fires.
+            badge_html = (
+                f'<span id="voucher-balance" hx-swap-oob="true" '
+                f'class="badge badge-neutral font-mono text-xs px-2.5 py-2.5 '
+                f'rounded-lg border-none tracking-wide shrink-0">'
+                f'CNY {intcomma(f"{available:.2f}")}'
+                f'</span>'
+            )
+            response = HttpResponse(badge_html, status=200)
+            response['HX-Trigger'] = json.dumps({
+                "voucherLockConflict": {
+                    "available": str(available),
+                    "locked": str(locked_by_other),
+                    "requested": str(user_input),
+                    "total_funds": str(total_funds),
+                    "abandon_minutes": ABANDONED_LOCK_MINUTES,
+                }
+            })
+            return response
+
+        # Abandoned: silently release the other session's locks and
+        # fall through to the normal apply below. No SWAL, no confirm.
+        other_locks.update(
+            is_locked=False,
+            locked_at=None,
+            locked_by_session=None,
+            locked_amount=Decimal('0.00'),
+            last_touched_at=None,
+        )
+
     with transaction.atomic():
         _unlock_vouchers_for_session(user, session_key)
         locked_rows, total_locked = _lock_vouchers_for_session(
@@ -1390,112 +1474,6 @@ def apply_voucher(request):
 
     updated_summary_total_oob_string, _, _ = update_total_payable(request, cart)
     final_payload = voucher_wrapper_oob + oob_html_1 + oob_html_2 + updated_summary_total_oob_string
-    broadcast_cart_change(request)
-    return HttpResponse(final_payload)
-
-
-@require_POST
-def force_takeover_voucher(request):
-    """
-    Force-unlock voucher rows held by other sessions for this user, then
-    re-lock the requested amount for the current session.
-
-    Called by the "Another cart is holding your voucher" SweetAlert confirm
-    branch. The conflict was detected in apply_voucher; this endpoint
-    resolves it by explicitly ceding priority to the caller.
-
-    Not idempotent: calling this will always unlock-then-relock. Safe to
-    call while inside a normal HTMX request, but do not call it from any
-    path that has not just shown the user the conflict modal.
-    """
-    user = request.user
-    if not user.is_authenticated:
-        return JsonResponse({"status": "error"}, status=403)
-
-    session_key = request.session.session_key or ""
-    if not session_key:
-        return JsonResponse({"status": "error"}, status=400)
-
-    try:
-        user_input = Decimal(str(request.POST.get('voucher_amount', '0')).replace(",", ""))
-    except (ValueError, TypeError):
-        return JsonResponse({"status": "error", "message": "Invalid amount"}, status=400)
-
-    if user_input <= 0:
-        return JsonResponse({"status": "error", "message": "Invalid amount"}, status=400)
-
-    cart = Cart.objects.get(user=user)
-
-    with transaction.atomic():
-        # 1. Release ALL locks for this user, regardless of session.
-        CustomerVoucher.objects.filter(
-            owner=user, locked_amount__gt=0,
-        ).update(
-            is_locked=False, locked_at=None, locked_by_session=None,
-            locked_amount=Decimal('0.00'),
-        )
-
-        # 2. Re-acquire the requested amount for the current session.
-        locked_rows, total_locked = _lock_vouchers_for_session(
-            user, session_key, user_input,
-        )
-
-    if total_locked < user_input - Decimal('0.01'):
-        # Race: another session consumed the rows between release and
-        # re-acquire. Extremely rare; treat as a plain insufficient-funds
-        # case and tell the user.
-        return htmx_invalid_voucher_response(
-            request, str(get_cash_voucher_balance(request)),
-            "Voucher Balance Engaged｜現金券已被佔用",
-            "Part of your voucher balance was claimed in another window "
-            "while we were transferring the lock. Please try again.<br>"
-            "在轉移鎖定期間，部分現金券金額已被其他視窗佔用，請重試。",
-        )
-
-    # 3. Update session state.
-    formatted_voucher_applied = intcomma(f"{user_input:.2f}")
-    
-    # Read the actual post-lock balance
-    post_apply_available = get_cash_voucher_balance(request)
-    formatted_cash_voucher_balance = intcomma(f"{post_apply_available:.2f}")
-
-    request.session["applied_voucher"] = {
-        "applied_voucher_amount": str(user_input),
-        "applied_voucher_amount_foreign": str(
-            calculate_foreign_amount(request, user_input)[1]
-        ).replace(",", ""),
-    }
-    request.session.modified = True
-
-    # 4. Render the standard applied-voucher payload: wrapper + balance
-    #    badge + summary row + total payable, identical to apply_voucher's
-    #    success path so the caller does not need to branch on which
-    #    endpoint resolved the apply.
-    context = {'voucher_applied': user_input}
-    voucher_wrapper_oob = render_to_string(
-        'store/partials/voucher_active.html', context, request=request,
-    )
-
-    oob_html_1 = (
-        f'<span id="voucher-balance" hx-swap-oob="true" '
-        f'class="badge badge-neutral font-mono text-xs px-2.5 py-2.5 rounded-lg '
-        f'border-none tracking-wide shrink-0">CNY {formatted_cash_voucher_balance}</span>'
-    )
-
-    foreign_currency_symbol, formatted_voucher_applied_foreign = (
-        calculate_foreign_amount(request, user_input)
-    )
-    oob_html_2 = f'''
-        <span id="summary_voucher_applied" hx-swap-oob="true">¥ ({formatted_voucher_applied})</span>
-        <span id="summary_voucher_applied_foreign" hx-swap-oob="true">{ foreign_currency_symbol } ({formatted_voucher_applied_foreign})</span>
-    '''
-
-    updated_summary_total_oob_string, _, _ = update_total_payable(request, cart)
-
-    final_payload = (
-        voucher_wrapper_oob + oob_html_1 + oob_html_2
-        + updated_summary_total_oob_string
-    )
     broadcast_cart_change(request)
     return HttpResponse(final_payload)
 
@@ -2327,6 +2305,20 @@ def checkout(request):
         cart = Cart.objects.filter(user=user).first()
     else:
         cart = Cart.objects.filter(cart_id=_cart_id(request)).first()
+
+    # Finalized-cart bounce (Scope 2). Same reasoning as cart()'s
+    # bounce: a session other than the finalizer must not proceed
+    # through checkout on a finalized cart. Bail before any writes.
+    if (
+        cart
+        and cart.finalized_at is not None
+        and cart.finalized_by_session != request.session.session_key
+    ):
+        if request.headers.get("HX-Request"):
+            response = HttpResponse("", status=200)
+            response["HX-Redirect"] = "/carts/cart/"
+            return response
+        return redirect("cart")
 
     # -----------------------------------------------------------------
     # 🌟 CRITICAL GATEKEEPER: Stop Stale Checkouts on Forward Navigation

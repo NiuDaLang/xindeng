@@ -14,6 +14,15 @@ class Cart(models.Model):
     cart_id             = models.CharField(max_length=250, blank=True)
     user                = models.OneToOneField(Account, on_delete=models.CASCADE, related_name='cart_user', blank=True, null=True)
     date_added          = models.DateField(auto_now_add=True)
+    # Finalization markers. Set when this cart is checked out (PayPal
+    # capture, bank-transfer place_order, or zero-due voucher
+    # settlement). Any other session landing on this cart after
+    # finalization is bounced with a "Cart Already Checked Out" SWAL
+    # and given a fresh cart. finalized_by_session identifies the
+    # session that completed the checkout so that the completing
+    # session itself is not bounced on its own success page.
+    finalized_at        = models.DateTimeField(blank=True, null=True)
+    finalized_by_session = models.CharField(max_length=100, blank=True, null=True)
 
     def __str__(self):
         return self.cart_id

@@ -32,6 +32,15 @@ RATE_LOCK_HOURS = 24
 # offset.
 BANK_HOLD_HOURS = 72
 
+# Voucher-lock abandonment window. If a session holds a
+# CustomerVoucher lock and has not touched the cart in this many
+# minutes, another session's apply attempt will silently recover the
+# lock (release the previous holder's locks and apply its own
+# amount). Replaces the old force_takeover_voucher + confirm-SWAL
+# flow. See carts.views.apply_voucher and the 2026-12-12 design
+# discussion.
+ABANDONED_LOCK_MINUTES = 15
+
 # Instant e-product download token lifetime. Issued by
 # orders.utils.issue_download_token with the default ttl_hours.
 DOWNLOAD_TOKEN_INSTANT_HOURS = 168  # 7 days

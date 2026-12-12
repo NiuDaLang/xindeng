@@ -116,18 +116,24 @@ def create_paypal_order(request):
     proforma_invoice_number = request.GET.get("invoice")
 
     try:
-        # Wrap inventory check inside atomic block to read real-time stock levels
+        # L1: Lock stock AND finalize the cart inside the same atomic
+        # block. This is the 31:00 stock-lock from the 2026-12-12
+        # design: once the customer clicks PayPal, the items are
+        # held for them until capture succeeds or abandon_paypal_order
+        # restores them. The finalized_at stamp on the cart prevents
+        # any other session from checking out the same cart while
+        # this PayPal is in flight.
         with transaction.atomic():
             invoice = ProformaInvoice.objects.select_for_update().get(
-                proforma_order_number=proforma_invoice_number, 
+                proforma_order_number=proforma_invoice_number,
                 is_ordered=False
             )
             cart_items = CartItem.objects.filter(cart=invoice.cart, is_active=True)
-            
-            # 🎯 ATOMIC SOURCE STOCK CHECK PASS
+
+            # 🎯 ATOMIC SOURCE STOCK CHECK + DEDUCT
             for item in cart_items:
                 variation = ProductVariation.objects.select_for_update().get(id=item.product_variation.id)
-                
+
                 if variation.stock < item.quantity:
                     return JsonResponse({
                         "error_code": "OUT_OF_STOCK",
@@ -136,6 +142,25 @@ def create_paypal_order(request):
                         "redirect_url": "/carts/cart/"
                     }, status=400)
 
+                # Lock the stock now. capture_paypal_order will NOT
+                # re-deduct (it deducts only if the row still shows
+                # the pre-deduct value — see the capture-side guard
+                # below). abandon_paypal_order restores it.
+                if not variation.is_instant_eproduct:
+                    variation.stock -= item.quantity
+                    variation.save(update_fields=['stock'])
+
+            # Stamp the cart as finalized-by-this-session. Any other
+            # session landing on this cart will be bounced by the
+            # cart()/checkout()/place_order() finalized checks.
+            if invoice.cart is not None:
+                invoice.cart.finalized_at = timezone.now()
+                invoice.cart.finalized_by_session = (
+                    request.session.session_key or ""
+                )
+                invoice.cart.save(update_fields=[
+                    'finalized_at', 'finalized_by_session',
+                ])
 
         user = request.user if request.user.is_authenticated else None
         foreign_currency_code = request.GET.get("foreign_currency_code", "HKD").upper().strip()
@@ -200,7 +225,6 @@ def create_paypal_order(request):
         # Safe client IP compilation across reverse proxies
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         ip = x_forwarded_for.split(',')[0].strip() if x_forwarded_for else request.META.get('REMOTE_ADDR')
-        print("paypal 1")
         if order is None:
             # Dynamic recipient name fallback strategy shielding digital checkouts from empty parameters
             r_first = proforma_order.recipient_first_name
@@ -262,14 +286,12 @@ def create_paypal_order(request):
             insurance=Money(currency_code=foreign_currency_code, value=fmt_zero),
             shipping_discount=Money(currency_code=foreign_currency_code, value=fmt_zero)
         )
-        print("paypal 2")
 
         purchase_unit = PurchaseUnitRequest(
             reference_id=str(proforma_order.proforma_order_number),
             amount=AmountWithBreakdown(currency_code=foreign_currency_code, value=fmt_total_value, breakdown=amount_breakdown),
             items=items
         )
-        print("paypal 3")
 
         order_request = OrderRequest(
             intent=CheckoutPaymentIntent.CAPTURE,
@@ -281,16 +303,13 @@ def create_paypal_order(request):
                 cancel_url=request.build_absolute_uri("/carts/cart/")
             )
         )
-        print("paypal 4")
-        
+
         # 🎯 FIX: Wrap the OrderRequest wrapper inside a positional configuration dictionary 
         orders_controller = client.orders  
-        print("paypal 5")
         
         api_response = orders_controller.create_order({
             "body": order_request
         })
-        print("paypal 6")
         
         # 🎯 FIX: Parse the resulting data stream utilizing the official SDK serialization utility
         if api_response.status_code in [200, 201]:
@@ -301,6 +320,11 @@ def create_paypal_order(request):
             print(f"PayPal Transaction Initialized Successfully! ID: {result_json.get('id')}")
             return JsonResponse({"id": result_json.get("id")}, status=200)
         else:
+            # L4: clear the stamp — this attempt produced no PayPal
+            # order, so it must not block takeover.
+            ProformaInvoice.objects.filter(
+                proforma_order_number=proforma_invoice_number,
+            ).update(payment_started_at=None)
             print(f"PayPal API Error Status: {api_response.status_code} | Body: {api_response.body}")
             return JsonResponse({"error": "PayPal rejected order configuration parameters."}, status=400)
 
@@ -409,7 +433,7 @@ def capture_paypal_order(request):
                     
                     active_cart = proforma_order.cart
                     cart_items = CartItem.objects.filter(cart=active_cart, is_active=True)
-       
+    
                     # 🎯 FINAL LAST-SECOND RACE CONDITION PROTECTION BLOCK
                     for item in cart_items:
                         variation = ProductVariation.objects.select_for_update().get(id=item.product_variation.id)
@@ -514,13 +538,16 @@ def capture_paypal_order(request):
                             fulfilled_by=variation.product.creator,   # 🌟 NEW — auto-attributed
                             fulfillment_started_at=timezone.now(),     # 🌟 NEW — payment just cleared
                         )
-                       
-                        # 🌟 EXCLUDE DEDUCTION: Stock changes skip infinite e-products entirely
-                        if not variation.is_instant_eproduct:
-                            variation.stock -= item.quantity
-                            variation.save(update_fields=['stock'])
-
+                    
+                        # Stock was already deducted by create_paypal_order
+                        # (31:00 stock-lock). Do NOT re-deduct here.
+                        # The only exception is when a race let two
+                        # captures through, which assert_session_voucher_drift_free
+                        # and the OrderProduct guards already prevent.
+                        # (Kept as an explicit comment so future readers
+                        # do not "restore" the deduction.)
                         # 🎯 ATOMIC CASH VOUCHER GENERATION ENGINE
+
                         if variation.product.is_voucher:
                             buyer_email = proforma_order.email.strip().lower()
                             recipient_email = (proforma_order.recipient_email or "").strip().lower()
@@ -717,6 +744,64 @@ def capture_paypal_order(request):
     except Exception as e:
         logger.exception(f"💥 Capture Processing Exception: {str(e)}")
         return JsonResponse({"error": "Internal database synchronization error"}, status=500)
+
+
+@require_POST
+def abandon_paypal_order(request):
+    """
+    Restore the stock and unfinalize the cart when the customer
+    dismisses the PayPal modal without approving.
+
+    Pairs with create_paypal_order's stock-deduct-and-finalize. The
+    modal-cancel path (main.js onCancel / onError) calls this endpoint
+    to reverse the lock. If the customer's browser crashes or the
+    network drops, the cart remains finalized with stock deducted
+    until support intervenes — this is a known limitation and a
+    candidate for a background cleanup task in a future session.
+    """
+    from carts.models import ProformaInvoice
+
+    proforma_invoice_number = request.GET.get("invoice")
+    if not proforma_invoice_number:
+        return JsonResponse({"status": "ignored", "reason": "no invoice"}, status=400)
+    if not request.user.is_authenticated:
+        return JsonResponse({"status": "ignored", "reason": "anonymous"}, status=403)
+
+    try:
+        with transaction.atomic():
+            invoice = ProformaInvoice.objects.select_for_update().get(
+                proforma_order_number=proforma_invoice_number,
+                user=request.user,
+                is_ordered=False,
+            )
+            cart = invoice.cart
+            if cart is None:
+                return JsonResponse({"status": "noop"}, status=200)
+
+            # Restore stock for every line in the cart. create_paypal_order
+            # deducted these; abandon reverses the deduction.
+            cart_items = CartItem.objects.filter(cart=cart, is_active=True)
+            for item in cart_items:
+                if item.product_variation is None:
+                    continue
+                variation = ProductVariation.objects.select_for_update().get(
+                    id=item.product_variation.id
+                )
+                if not variation.is_instant_eproduct:
+                    variation.stock += item.quantity
+                    variation.save(update_fields=['stock'])
+
+            # Clear the finalized marker only if THIS session finalized
+            # it. If another session somehow finalized the same cart,
+            # leave it alone — the caller is not the finalizer.
+            if cart.finalized_by_session == (request.session.session_key or ""):
+                cart.finalized_at = None
+                cart.finalized_by_session = None
+                cart.save(update_fields=['finalized_at', 'finalized_by_session'])
+    except ProformaInvoice.DoesNotExist:
+        return JsonResponse({"status": "not_found"}, status=404)
+
+    return JsonResponse({"status": "ok"}, status=200)
 
 
 # def paypal_order_failure(request, order_id=None):

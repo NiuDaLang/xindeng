@@ -70,6 +70,7 @@ import pytest
 from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
+from django.db.models import Sum
 
 from accounts.models import Account, CustomerVoucher
 from carts.models import Cart
@@ -248,6 +249,97 @@ def mock_capture(monkeypatch, capture_response_body):
     from orders import paypal
 
     fake_controller = MagicMock()
+    fake_controller.capture_order.return_value = MagicMock(
+        status_code=200,
+        body=capture_response_body,
+    )
+    fake_client = MagicMock()
+    fake_client.orders = fake_controller
+
+    monkeypatch.setattr(paypal, "client", fake_client)
+    monkeypatch.setattr(
+        paypal.APIHelper,
+        "json_serialize",
+        lambda obj: json.dumps(obj),
+        raising=False,
+    )
+    return fake_controller
+
+
+@pytest.fixture
+def mock_create(monkeypatch):
+    """
+    Patch orders.paypal so create_paypal_order's call to
+    client.orders.create_order returns a 201 with a minimal body.
+    """
+    import json
+    from orders import paypal
+
+    fake_controller = MagicMock()
+    fake_controller.create_order.return_value = MagicMock(
+        status_code=201,
+        body={"id": "PAYPAL-ORDER-ID-0001"},
+    )
+    fake_client = MagicMock()
+    fake_client.orders = fake_controller
+
+    monkeypatch.setattr(paypal, "client", fake_client)
+    monkeypatch.setattr(
+        paypal.APIHelper,
+        "json_serialize",
+        lambda obj: json.dumps(obj),
+        raising=False,
+    )
+    return fake_controller
+
+
+@pytest.fixture
+def mock_create_failure(monkeypatch):
+    """Same as mock_create but create_order returns 400."""
+    import json
+    from orders import paypal
+
+    fake_controller = MagicMock()
+    fake_controller.create_order.return_value = MagicMock(
+        status_code=400,
+        body={"error": "rejected"},
+    )
+    fake_client = MagicMock()
+    fake_client.orders = fake_controller
+
+    monkeypatch.setattr(paypal, "client", fake_client)
+    monkeypatch.setattr(
+        paypal.APIHelper,
+        "json_serialize",
+        lambda obj: json.dumps(obj),
+        raising=False,
+    )
+    return fake_controller
+
+@pytest.fixture
+def mock_paypal(monkeypatch, capture_response_body):
+    """
+    Patch orders.paypal's module-level `client` once, configuring both
+    create_order (returns 201 + minimal body) and capture_order (returns
+    200 + capture_response_body). Replaces the older separate
+    mock_create / mock_capture fixtures, which both patched
+    paypal.client and clobbered each other when a test requested both —
+    the second fixture's unconfigured create_order returned a MagicMock
+    status_code, tripping create_paypal_order's `in [200, 201]` check
+    and producing a spurious 400.
+
+    Existing tests that only need capture can keep using mock_capture
+    (unchanged, below) as long as they don't also request mock_create.
+    Tests that need both must use mock_paypal.
+    """
+    import json
+    from orders import paypal
+
+    fake_controller = MagicMock()
+    fake_controller.create_order.return_value = MagicMock(
+        status_code=201,
+        body={"id": "PAYPAL-ORDER-ID-0001"},
+    )
     fake_controller.capture_order.return_value = MagicMock(
         status_code=200,
         body=capture_response_body,
@@ -973,47 +1065,21 @@ class VoucherLockTakeoverTests(TestCase):
         self.assertEqual(Decimal(payload["available"]), Decimal("500.00"))
         self.assertEqual(Decimal(payload["total_funds"]), Decimal("1000.00"))
 
-    # ── 2. Takeover endpoint ────────────────────────────────────────
-    def test_force_takeover_voucher_reassigns_lock(self):
-        self._make_voucher("1000.00")
-
-        client_a = Client()
-        self._apply(client_a, 500)
-        self.assertEqual(
-            CustomerVoucher.objects.filter(
-                is_locked=True,
-                locked_by_session=client_a.session.session_key,
-            ).count(),
-            1,
-        )
-
-        client_b = Client()
-        self._apply(client_b, 500)  # conflict triggered; no lock acquired
-
-        resp = client_b.post(
-            reverse("force_takeover_voucher"),
-            {"voucher_amount": "500.00"},
-            HTTP_HX_REQUEST="true",
-        )
-        self.assertEqual(resp.status_code, 200)
-
-        self.assertEqual(
-            CustomerVoucher.objects.filter(
-                is_locked=True,
-                locked_by_session=client_b.session.session_key,
-            ).count(),
-            1,
-        )
-        self.assertEqual(
-            CustomerVoucher.objects.filter(
-                is_locked=True,
-                locked_by_session=client_a.session.session_key,
-            ).count(),
-            0,
-        )
-
-    # ── 3. checkout() POST rejects a stolen lock ────────────────────
+    # ── 2. checkout() POST rejects a stolen lock ────────────────────
     def test_checkout_rejects_if_voucher_stolen(self):
+        """
+        Simulates a session whose CustomerVoucher lock was released by
+        another session (abandoned-lock recovery, hold expiry, or a
+        sibling session's reset). Under the new abandonment-recovery
+        model there is no force_takeover endpoint — the lock
+        disappears when another session silently recovers it. The
+        checkout() POST guard must still refuse to place an order
+        against a session that no longer holds the lock it claims.
+
+        Setup: A applies, then the voucher rows are directly
+        reassigned to a foreign session key (simulating recovery).
+        A's session still shows "applied_voucher" but holds no rows.
+        """
         from unittest.mock import patch
         from carts.views import checkout as checkout_view
         from carts.forms import ProformaInvoiceForm
@@ -1022,19 +1088,21 @@ class VoucherLockTakeoverTests(TestCase):
 
         client_a = Client()
         self._apply(client_a, 500)
+        session_a_key = client_a.session.session_key
 
-        client_b = Client()
-        self._apply(client_b, 500)
-        client_b.post(
-            reverse("force_takeover_voucher"),
-            {"voucher_amount": "500.00"},
-            HTTP_HX_REQUEST="true",
+        # Simulate recovery: a different session now holds the locks.
+        # This is what apply_voucher's abandonment branch does after
+        # ABANDONED_LOCK_MINUTES — but we do it directly for the test
+        # so the timing doesn't matter.
+        CustomerVoucher.objects.filter(
+            owner=self.user, locked_by_session=session_a_key,
+        ).update(
+            locked_by_session="foreign-session-key",
+            last_touched_at=timezone.now(),
         )
 
-        # A now POSTs to checkout. The voucher-lock guard sits inside
-        # the `if proforma_invoice_form.is_valid():` branch, so we
-        # patch is_valid() and cleaned_data to skip form validation.
-        # The test's subject is the guard, not ProformaInvoiceForm.
+        # A's session still has "applied_voucher" in it, but no longer
+        # holds the underlying rows.
         session_a = client_a.session
         session_a.save()
 
@@ -1044,10 +1112,6 @@ class VoucherLockTakeoverTests(TestCase):
         request.session = session_a
         request.COOKIES = {"user_currency": "HKD"}
 
-        # 🔒 RequestFactory bypasses MessageMiddleware. Attach a minimal
-        # storage backend so messages.warning() inside checkout() does
-        # not raise MessageFailure. The guard fires before any render,
-        # so an in-memory list is sufficient.
         from django.contrib.messages.storage.fallback import FallbackStorage
         request._messages = FallbackStorage(request)
 
@@ -1083,13 +1147,10 @@ class VoucherLockTakeoverTests(TestCase):
              ):
             response = checkout_view(request)
 
-        # Two independent guards now refuse a stolen lock:
-        #  1. The GET-side guard (added for the walkthrough fix) fires
-        #     first and returns HX-Redirect (200) or redirect (302).
-        #  2. The POST-side guard fires inside proforma_invoice_form.is_valid()
-        #     and returns HX-Trigger with "Voucher Lock Lost".
-        # Either refusal is correct — the test asserts that refusal
-        # happened, not which guard produced it.
+        # Either the GET-side refresh_applied_voucher_lock (which runs
+        # before form validation) or the POST-side lock guard should
+        # refuse. The refusal signature: HX-Redirect to cart, or an
+        # HX-Trigger with "Voucher Lock Lost", or a 302.
         trigger = response.get("HX-Trigger") or ""
         hx_redirect = response.get("HX-Redirect") or ""
         is_302 = response.status_code in (301, 302)
@@ -1101,14 +1162,14 @@ class VoucherLockTakeoverTests(TestCase):
         )
         self.assertTrue(
             refused,
-            f"Expected checkout() to refuse after takeover. "
+            f"Expected checkout() to refuse after lock recovery. "
             f"Got status={response.status_code}, "
             f"HX-Trigger={trigger!r}, HX-Redirect={hx_redirect!r}",
         )
 
         self.assertNotIn("applied_voucher", session_a)
 
-    # ── 4. Hold-expiry unlock ───────────────────────────────────────
+    # ── 3. Hold-expiry unlock ───────────────────────────────────────
     def test_bank_hold_expiry_unlocks_vouchers(self):
         from orders.tasks import check_and_expire_hold
         from orders.models import Order, OrderVoucherUsage
@@ -1145,7 +1206,6 @@ class VoucherLockTakeoverTests(TestCase):
         self.assertFalse(voucher.is_locked)
         self.assertIsNone(voucher.locked_at)
         self.assertIsNone(voucher.locked_by_session)
-
 
 # ──────────────────────────────────────────────────────────────────
 # Backlog 65 unit 3 — voucher-drift refusal
@@ -1421,3 +1481,156 @@ class TestCheckoutGuard2BalanceRead:
         )
         # And the session must not have been wiped by the bounce.
         assert "applied_voucher" in client.session
+
+
+class TestAbandonedLockRecovery:
+    """
+    Locks are held by an active session and released only on payment
+    (balance debited), on hold expiry (72h bank hold), or on
+    abandonment (no HTTP activity by the lock holder for
+    ABANDONED_LOCK_MINUTES, at which point another session can
+    silently recover the lock).
+
+    Fixture note: this class does NOT use instant_digital_chain
+    because that fixture's cart item is ¥10, which makes
+    apply_voucher's max_usable = min(wallet, grand_total) cap at ¥10.
+    Any apply attempt above 10 hits the "Input Error" branch before
+    the abandonment logic runs. We build a ¥2000 cart instead.
+    """
+
+    def _build_cart(self, user, price="2000.00", wallet="1000.00"):
+        from accounts.models import UserProfile
+        from carts.models import Cart, CartItem
+        from category.models import Category
+        from store.models import Product, ProductVariation
+
+        UserProfile.objects.get_or_create(user=user)
+        cart = Cart.objects.create(cart_id=f"abandon-cart-{user.pk}", user=user)
+
+        cat = Category.objects.create(
+            category_name=f"Abandon Cat {user.pk}",
+            slug=f"abandon-cat-{user.pk}",
+            product_format="e-product",
+        )
+        prod = Product.objects.create(
+            product_name=f"Abandon Prod {user.pk}",
+            category=cat,
+            is_digital=True,
+            digital_fulfillment_type="INSTANT",
+            is_physical=False,
+            is_voucher=False,
+            is_active=True,
+            status="Published",
+        )
+        variation = ProductVariation.objects.create(
+            product=prod, price=Decimal(price),
+            stock=10, is_available=True,
+        )
+        CartItem.objects.create(
+            cart=cart, user=user, product_variation=variation,
+            quantity=1, is_active=True,
+        )
+        CustomerVoucher.objects.create(
+            owner=user, value=Decimal(wallet), balance=Decimal(wallet),
+            purchaser_email=user.email, registered_email=user.email,
+            is_claimed=True, claimed_date=timezone.now(), is_used=False,
+        )
+        return cart
+
+    def _apply(self, client, user, amount):
+        client.force_login(user)
+        return client.post(
+            reverse("apply_voucher"),
+            {"voucher_amount": str(amount)},
+            HTTP_HX_REQUEST="true",
+        )
+
+    def test_active_holder_blocks_challenger(self, db, django_user_model):
+        """B is told to wait while A is active."""
+        user = django_user_model.objects.create_user(
+            username="abandon_user_a",
+            email="abandon-a@example.com",
+            receive_newsletter=False, password="x", is_active=True,
+        )
+        self._build_cart(user, price="2000.00", wallet="1000.00")
+
+        client_a = Client()
+        resp = self._apply(client_a, user, 500)
+        assert "voucherLockConflict" not in (resp.get("HX-Trigger") or "")
+
+        client_b = Client()
+        resp = self._apply(client_b, user, 500)
+        assert "voucherLockConflict" in (resp.get("HX-Trigger") or "")
+
+    def test_abandoned_holder_releases_silently(self, db, django_user_model):
+        """B can recover A's lock after A goes silent."""
+        from core.policies import ABANDONED_LOCK_MINUTES
+        from datetime import timedelta as _td
+
+        user = django_user_model.objects.create_user(
+            username="abandon_user_b",
+            email="abandon-b@example.com",
+            receive_newsletter=False, password="x", is_active=True,
+        )
+        self._build_cart(user, price="2000.00", wallet="1000.00")
+
+        client_a = Client()
+        self._apply(client_a, user, 500)
+        session_a_key = client_a.session.session_key
+
+        # Backdate A's last_touched_at past the abandonment threshold.
+        CustomerVoucher.objects.filter(
+            owner=user, locked_by_session=session_a_key,
+        ).update(
+            last_touched_at=(
+                timezone.now()
+                - _td(minutes=ABANDONED_LOCK_MINUTES)
+                - _td(minutes=1)
+            ),
+        )
+
+        client_b = Client()
+        resp = self._apply(client_b, user, 500)
+        # Silent recovery — no conflict SWAL.
+        assert "voucherLockConflict" not in (resp.get("HX-Trigger") or "")
+
+        session_b_key = client_b.session.session_key
+        a_held = CustomerVoucher.objects.filter(
+            owner=user, locked_by_session=session_a_key, locked_amount__gt=0,
+        ).exists()
+        b_held = CustomerVoucher.objects.filter(
+            owner=user, locked_by_session=session_b_key, locked_amount__gt=0,
+        ).exists()
+        assert not a_held
+        assert b_held
+        
+
+class TestCartFinalizedBounce:
+    """
+    Once a cart is finalized by one session (checked out), any other
+    session landing on it is bounced to a fresh cart with a SWAL.
+    """
+
+    def test_checkout_bounces_finalized_cart(
+        self, client, instant_digital_chain,
+    ):
+        from carts.models import Cart
+        from django.utils import timezone
+
+        chain = instant_digital_chain(quantity=1)
+        user = chain["user"]
+        invoice = chain["invoice"]
+
+        # Simulate a checkout finalized by *another* session.
+        Cart.objects.filter(pk=invoice.cart.pk).update(
+            finalized_at=timezone.now(),
+            finalized_by_session="some-other-session",
+        )
+
+        client.force_login(user)
+        url = reverse("checkout")
+        response = client.get(url)
+
+        # Must redirect to cart, not render the checkout page.
+        assert response.status_code in (301, 302)
+        assert response.url == reverse("cart")
