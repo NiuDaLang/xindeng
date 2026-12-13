@@ -33,6 +33,7 @@ import traceback
 from carts.models import Cart
 from django.core.exceptions import ObjectDoesNotExist
 from creators.models import CreatorProfile
+from decimal import Decimal
 
 
 logger = logging.getLogger(__name__)
@@ -220,9 +221,12 @@ def check_and_expire_hold(order_id):
                         voucher.is_locked = False
                         voucher.locked_at = None
                         voucher.locked_by_session = None
+                        voucher.locked_amount = Decimal('0.00')
+                        voucher.last_touched_at = None
                         voucher.save(update_fields=[
                             'balance', 'is_used', 'used_date',
                             'is_locked', 'locked_at', 'locked_by_session',
+                            'locked_amount', 'last_touched_at'
                         ])
                         
                         # 🌟 NEW: Write the ledger entry

@@ -1399,7 +1399,19 @@ def process_order_cancellation(request, order_number):
                         voucher = usage.voucher
                         voucher.balance += usage.amount_deducted
                         voucher.is_used = False
-                        voucher.save(update_fields=['balance', 'is_used'])
+                        
+                        # 🌟 THE FIX: Clear the lock state so the abandoned ghost 
+                        # doesn't hold funds hostage.
+                        voucher.is_locked = False
+                        voucher.locked_at = None
+                        voucher.locked_by_session = None
+                        voucher.locked_amount = Decimal('0.00')
+                        voucher.last_touched_at = None
+                        
+                        voucher.save(update_fields=[
+                            'balance', 'is_used', 'is_locked', 'locked_at', 
+                            'locked_by_session', 'locked_amount', 'last_touched_at'
+                        ])
                         _record_voucher_ledger(voucher, usage.amount_deducted, 'REFUND_RESTORE', reference_order=order)
 
                 # 3. Mark order as cancelled

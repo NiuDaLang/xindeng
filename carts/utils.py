@@ -702,6 +702,21 @@ def _lock_vouchers_for_session(user, session_key, amount_to_lock):
     from accounts.models import CustomerVoucher
     from django.db.models import F
 
+    # 🌟 THE SINGLE-SESSION ENFORCEMENT
+    # If any row for this user is locked by ANOTHER session, refuse to
+    # lock anything here. This forces the caller (refresh_applied_voucher_lock
+    # or apply_voucher) to either wait, abandon, or wipe.
+    # 
+    # We check this OUTSIDE the select_for_update() loop because if we
+    # check inside, a race condition could theoretically let two sessions
+    # interleave row-grabs.
+    other_session_lock_exists = CustomerVoucher.objects.filter(
+        owner=user, locked_amount__gt=0
+    ).exclude(locked_by_session=session_key).exists()
+    
+    if other_session_lock_exists:
+        return [], Decimal('0.00')
+
     # Only rows with free balance are candidates.
     candidates = CustomerVoucher.objects.select_for_update().filter(
         owner=user, is_used=False, balance__gt=F('locked_amount'),

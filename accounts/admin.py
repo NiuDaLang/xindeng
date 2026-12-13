@@ -9,6 +9,16 @@ from accounts.tasks import send_campaign_announcement_email_task
 from django.db import transaction
 from django.utils import timezone
 
+# accounts/admin.py — ADD to existing imports
+from decimal import Decimal
+from datetime import timedelta
+
+from django.db.models import Sum, Subquery, OuterRef
+from django.urls import reverse
+
+from core.policies import ABANDONED_LOCK_MINUTES
+from carts.models import ProformaInvoice
+from django.utils.html import format_html, format_html_join
 
 # get user model
 from django.contrib.auth import get_user_model
@@ -40,8 +50,267 @@ class UserProductListAdmin(admin.ModelAdmin):
 
 
 class CustomerVoucherAdmin(admin.ModelAdmin):
-    list_display = ('id', 'value', 'balance', 'owner', 'purchaser_email', 'registered_email', 'is_claimed', 'claimed_date', 'is_used', 'used_date', 'created_date', 'updated_date')
+    """
+    Lock surface for CustomerVoucher, added in Backlog 65 unit 2.
 
+    The three lock fields (locked_amount, locked_by_session, locked_at)
+    and the activity marker (last_touched_at) are lifecycle-managed by
+    carts.views.apply_voucher, carts.utils._lock_vouchers_for_session /
+    _unlock_vouchers_for_session, orders.utils.execute_atomic_voucher_deduction,
+    and orders.tasks.check_and_expire_hold. They are READ-ONLY here on
+    purpose — hand-editing them would let the admin desynchronize the
+    row from the session that actually holds the lock, which is a
+    fund-safety hazard the model invariants do not defend against.
+
+    Two distinct signals, shown side-by-side, deliberately NOT merged
+    (see CONSOLIDATION_HANDOFF_2026-12-10 §"Two lock sources shown on
+    the dashboard"):
+
+      * lock_state  — the CART-lock lifecycle. locked_amount > 0 means
+                      a session is holding funds. ACTIVE means the
+                      holder has touched the cart within
+                      ABANDONED_LOCK_MINUTES; ABANDONED means it has
+                      gone silent and any other session's next apply
+                      will silently recover it.
+
+      * bank_hold_total — the pending-bank-hold figure for this row's
+                      OWNER, summed across their un-settled bank
+                      ProformaInvoices. A row in a pending bank hold
+                      has locked_amount = 0 and an already-reduced
+                      balance; without this column it is
+                      indistinguishable from "no locks" from the
+                      CustomerVoucher row alone. The amount is
+                      per-owner, not per-row, because a ProformaInvoice
+                      can redeem across multiple voucher rows — so the
+                      figure repeats across each of that user's rows.
+                      That is intentional: it flags "this user has a
+                      pending hold", which is the support question.
+
+    See _bank_hold_q in carts/utils.py for the exact predicate this
+    mirrors. If that Q is ever changed, change the Subquery below in
+    lockstep, or the admin and the dashboard will disagree about
+    whether a hold exists.
+    """
+
+    list_display = (
+        'id_short',
+        'value',
+        'balance',
+        'locked_amount',
+        'owner',
+        'lock_state',
+        'last_touched_at',
+        'bank_hold_total',
+        'is_claimed',
+        'is_used',
+        'created_date',
+    )
+    list_display_links = ('id_short', 'value')
+    list_filter = ('is_locked', 'is_used', 'is_claimed', 'source')
+    search_fields = (
+        'purchaser_email',
+        'registered_email',
+        'owner__email',
+        'owner__username',
+        'locked_by_session',
+    )
+    date_hierarchy = 'created_date'
+    raw_id_fields = ('owner', 'refunded_from_order')
+
+    # Lock fields and audit-derived fields are NOT editable — see the
+    # class docstring. `bank_hold_summary` is a detail-view-only read
+    # that lists the qualifying ProformaInvoices; it is not a model
+    # field, so it must appear in readonly_fields to render.
+    readonly_fields = (
+        'id',
+        'locked_amount',
+        'is_locked',
+        'locked_at',
+        'locked_by_session',
+        'last_touched_at',
+        'bank_hold_summary',
+        'created_date',
+        'updated_date',
+    )
+
+    fieldsets = (
+        ("Identity｜身份", {
+            'fields': (
+                'id', 'owner', 'purchaser_email', 'registered_email',
+                'source', 'refunded_from_order',
+            ),
+        }),
+        ("Balance｜餘額", {
+            'fields': ('value', 'balance', 'locked_amount'),
+            'description': (
+                "value is the original face value. balance is what "
+                "remains after any debits. locked_amount is the "
+                "portion currently committed by a cart session; it is "
+                "NOT deducted from balance until payment clears. "
+                "available = balance − locked_amount."
+            ),
+        }),
+        ("Cart Lock｜購物車鎖定", {
+            'fields': (
+                'is_locked', 'locked_at',
+                'locked_by_session', 'last_touched_at',
+            ),
+            'description': (
+                "Lifecycle-managed. A lock older than "
+                f"{ABANDONED_LOCK_MINUTES} minutes without a "
+                "last_touched_at refresh is recoverable by any other "
+                "session's next apply. Do not hand-edit."
+            ),
+        }),
+        ("Bank Hold｜銀行保留", {
+            'fields': ('bank_hold_summary',),
+            'description': (
+                "Pending un-settled bank-transfer holds for this "
+                "voucher's owner. These have already been debited from "
+                "balance; they are a pending-refund-if-expired figure, "
+                "not a spendable one. Distinct from the cart lock above."
+            ),
+        }),
+        ("Flags｜狀態", {
+            'fields': ('is_claimed', 'claimed_date', 'is_used', 'used_date'),
+        }),
+        ("Timestamps｜時間", {
+            'fields': ('created_date', 'updated_date'),
+        }),
+    )
+
+    # ── Changelist annotations ────────────────────────────────────────
+    def get_queryset(self, request):
+        """
+        Annotate each row with this OWNER's pending-bank-hold total,
+        in a single query. The Subquery mirrors carts.utils._bank_hold_q
+        exactly — if that predicate changes (a new filter, a changed
+        field), this must change in lockstep or the admin and the
+        dashboard will disagree about whether a hold exists.
+
+        Guest vouchers (owner IS NULL) have no ProformaInvoice.user to
+        join on, so the Subquery returns NULL and the column renders
+        "—". That is correct: an unclaimed guest voucher cannot have a
+        pending bank hold because a bank hold requires a checkout,
+        which requires a claimed voucher.
+        """
+        qs = super().get_queryset(request).select_related('owner', 'refunded_from_order')
+
+        bank_hold_subq = (
+            ProformaInvoice.objects
+            .filter(
+                user=OuterRef('owner'),
+                is_ordered=True,
+                order_settled=False,
+                inventory_hold_expiry__gt=timezone.now(),
+                voucher_applied__gt=0,
+            )
+            .values('user')
+            .annotate(total=Sum('voucher_applied'))
+            .values('total')
+        )
+        return qs.annotate(_owner_bank_hold=Subquery(bank_hold_subq))
+
+    # ── Changelist columns ────────────────────────────────────────────
+    @admin.display(description='ID', ordering='id')
+    def id_short(self, obj):
+        return str(obj.id)[:8] + "…"
+
+    @admin.display(description='Lock', ordering='locked_amount')
+    def lock_state(self, obj):
+        """
+        Cart-lock lifecycle only. A bank-hold row reads "—" here even
+        though it has a non-zero bank_hold_total — the two states are
+        intentionally not merged. See the class docstring and
+        CONSOLIDATION_HANDOFF_2026-12-10 §"Two lock sources".
+
+        Ordering is by locked_amount (so the biggest held rows sort
+        first in either direction), not by the display string — the
+        emoji would sort arbitrarily.
+        """
+        if obj.locked_amount is None or obj.locked_amount <= 0:
+            return "—"
+
+        now = timezone.now()
+        # Fallback chain for legacy rows predating last_touched_at.
+        # A row with locked_amount > 0 always has at least locked_at
+        # stamped (the lock write sets it), but be defensive.
+        anchor = obj.last_touched_at or obj.locked_at or obj.created_date
+        if anchor is None:
+            return format_html(
+                '<span style="color:#b7791f;">🟡 ABANDONED</span>'
+            )
+        abandoned_at = anchor + timedelta(minutes=ABANDONED_LOCK_MINUTES)
+        if now >= abandoned_at:
+            return format_html(
+                '<span style="color:#b7791f;" title="Last touched: {}">🟡 ABANDONED</span>',
+                anchor.strftime('%Y-%m-%d %H:%M'),
+            )
+        return format_html(
+            '<span style="color:#2f855a;" title="Last touched: {}">🟢 ACTIVE</span>',
+            anchor.strftime('%Y-%m-%d %H:%M'),
+        )
+
+    @admin.display(description='Bank Hold', ordering='_owner_bank_hold')
+    def bank_hold_total(self, obj):
+        """
+        Per-owner pending-bank-hold total, repeated across each of that
+        user's rows. See the class docstring for why it is per-owner
+        and not per-row.
+        """
+        total = getattr(obj, '_owner_bank_hold', None) or Decimal('0.00')
+        if total <= 0:
+            return "—"
+        return format_html(
+            '<span style="color:#2b6cb0;" '
+            'title="Pending un-settled bank-transfer holds for this owner">'
+            '¥{}</span>',
+            f"{total:.2f}",
+        )
+
+    # ── Detail-view-only helper ───────────────────────────────────────
+    @admin.display(description='Pending bank holds')
+    def bank_hold_summary(self, obj):
+        if not obj.owner_id:
+            return format_html('{}', '<em style="color:#718096;">Guest voucher — no owner, no bank holds possible.</em>')
+
+        holds = (
+            ProformaInvoice.objects
+            .filter(
+                user_id=obj.owner_id,
+                is_ordered=True,
+                order_settled=False,
+                inventory_hold_expiry__gt=timezone.now(),
+                voucher_applied__gt=0,
+            )
+            .order_by('inventory_hold_expiry')
+        )
+
+        if not holds.exists():
+            return format_html('{}', '<em style="color:#718096;">None.</em>')
+
+        # Build a short list of links with amount + expiry.
+        links = []
+        for inv in holds:
+            url = reverse(
+                'admin:carts_proformainvoice_change', args=[inv.pk],
+            )
+            links.append(format_html(
+                '<a href="{}">{}</a> — ¥{} — expires {}',
+                url,
+                inv.proforma_order_number or f"(no number, pk={inv.pk})",
+                f"{inv.voucher_applied:.2f}",
+                inv.inventory_hold_expiry.strftime('%Y-%m-%d %H:%M'),
+            ))
+
+        total = sum(inv.voucher_applied for inv in holds)
+        header = format_html(
+            '<strong>Total pending: ¥{}</strong><br>',
+            f"{total:.2f}",
+        )
+        body = format_html_join('<br>', '{}', ((link,) for link in links))
+        return format_html('{}{}', header, body)
+    
 
 class AddressAdmin(admin.ModelAdmin):
     list_display = ('profile', 'is_default', 'label', 'address_line_1', 'address_line_2', 'city', 'state_province_region', 'postal_code', 'country', 'is_verified_by_google', 'last_updated')
