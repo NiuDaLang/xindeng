@@ -749,7 +749,18 @@ def cart(request):
                     voucher.is_locked = False
                     voucher.locked_at = None
                     voucher.locked_by_session = None
-                    voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session'])
+                    voucher.locked_amount = Decimal('0.00')
+                    voucher.last_touched_at = None
+                    voucher.save(update_fields=[
+                        'is_locked', 'locked_at', 'locked_by_session',
+                        'locked_amount', 'last_touched_at',
+                    ])
+
+                # for voucher in locked_vouchers:
+                #     voucher.is_locked = False
+                #     voucher.locked_at = None
+                #     voucher.locked_by_session = None
+                #     voucher.save(update_fields=['is_locked', 'locked_at', 'locked_by_session'])
                 print(f"解鎖｜Released active cash voucher holds for session: {current_session_key}")
 
         # 1. 🔥 THE INITIALIZATION FIX: Setup clean, blank baseline maps 

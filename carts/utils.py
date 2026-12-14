@@ -757,9 +757,18 @@ def _lock_vouchers_for_session(user, session_key, amount_to_lock):
 def _unlock_vouchers_for_session(user, session_key):
     """
     Release every CustomerVoucher row held by this session. Called from
-    reset_voucher and the cart view's Back-navigation self-heal.
+    reset_voucher, apply_voucher, refresh_applied_voucher_lock, and the
+    cart view's Back-navigation self-heal.
 
     Idempotent: unlocking rows that are not locked is a no-op.
+
+    Clears all five lock fields — including last_touched_at. Gotcha 136:
+    every lock-clear must touch is_locked, locked_amount, AND
+    last_touched_at. A stale last_touched_at on an unlocked row is
+    cosmetic today (the admin's lock_state gate reads locked_amount > 0
+    so it renders "—"), but leaving it means the admin's timestamp view
+    lies about when the row was last touched, and it is the same class
+    of gap that bit CASE B.
     """
     from accounts.models import CustomerVoucher
 
@@ -768,6 +777,7 @@ def _unlock_vouchers_for_session(user, session_key):
     ).update(
         is_locked=False, locked_at=None, locked_by_session=None,
         locked_amount=Decimal('0.00'),
+        last_touched_at=None,
     )
     
 
