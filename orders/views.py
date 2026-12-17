@@ -4,7 +4,7 @@ from carts.models import ProformaInvoice
 from carts.forms import ProformaInvoiceForm
 from xindeng import settings
 from accounts.data import COUNTRY_CODE, CURRENCY_SYMBOL, INTEGER_CURRENCIES
-from core.policies import BANK_HOLD_HOURS
+from core.policies import BANK_HOLD_HOURS, CANCELLATION_ADMIN_FEE_RATE
 from accounts.models import CustomerVoucher, Perk
 from accounts.evaluators import PerkEvaluator
 from .models import Payment, Order, OrderProduct, OrderVoucherUsage
@@ -1363,13 +1363,33 @@ def process_order_cancellation(request, order_number):
     # =========================================================================
     # 📝 EXECUTE SYSTEM ELIGIBILITY AUDIT & FEE HARVEST (Section C-c / C-d)
     # =========================================================================
-    # Calls the unified tuple generator built inside your order model instance
-    is_eligible, total_cancellation_fee, audit_message = order.evaluate_cancellation_details()
-    if not is_eligible:
-        if request.headers.get('Content-Type') == 'application/json':
-            return JsonResponse({"status": "INELIGIBLE", "error": audit_message}, status=400)
-        messages.error(request, audit_message)
-        return redirect('dashboard', subpage='orders') if request.user.is_authenticated else redirect('contact')
+    # Hold_Pending orders are UNPAID bank-transfer holds: nothing has been
+    # settled, no PayPal capture, no payout, no fee. The discount > 0 gate
+    # in evaluate_cancellation_details exists for PAID orders (where a
+    # platform/artisan-funded discount has settlement implications), and
+    # does not apply here. Run the eligibility gate only for non-hold
+    # orders; the Hold_Pending branch below does its own gating.
+    #
+    # Without this guard, a Hold_Pending order with ANY applied perk
+    # (discount > 0) was refused at the eligibility gate before the
+    # Hold_Pending branch ran — so the manual "Cancel Hold" button was
+    # unreachable for exactly the orders that need reverse_perk_usage_at_
+    # cancellation. check_and_expire_hold (72h expiry) still reverses on
+    # the automatic path, but the manual cancel must work too.
+    _is_unpaid_hold = (order.order_status == 'Hold_Pending' and not order.is_ordered)
+
+    if not _is_unpaid_hold:
+        is_eligible, total_cancellation_fee, audit_message = order.evaluate_cancellation_details()
+        if not is_eligible:
+            if request.headers.get('Content-Type') == 'application/json':
+                return JsonResponse({"status": "INELIGIBLE", "error": audit_message}, status=400)
+            messages.error(request, audit_message)
+            return redirect('dashboard', subpage='orders') if request.user.is_authenticated else redirect('contact')
+    else:
+        # Hold_Pending: no fee, no eligibility gate. The branch below
+        # restores stock, restores voucher, reverses perk, and marks
+        # Cancelled.
+        total_cancellation_fee = decimal.Decimal('0.00')
 
     # Enforce hard model constraints: Full voucher check completely overrides choices
     # paid_entirely_by_voucher = (order.voucher_applied >= order.total_due)
@@ -1380,7 +1400,7 @@ def process_order_cancellation(request, order_number):
     # =========================================================================
     # 🛑 SPECIAL CASE: UNPAID BANK HOLD (Hold_Pending)
     # =========================================================================
-    if order.order_status == 'Hold_Pending' and not order.is_ordered:
+    if _is_unpaid_hold:
         try:
             with transaction.atomic():
                 order = Order.objects.select_for_update().get(id=order.id)
@@ -1413,6 +1433,27 @@ def process_order_cancellation(request, order_number):
                             'locked_by_session', 'locked_amount', 'last_touched_at'
                         ])
                         _record_voucher_ledger(voucher, usage.amount_deducted, 'REFUND_RESTORE', reference_order=order)
+
+                # 2b. Reverse perk usage. place_order's bank-transfer path
+                # called mark_off_perk_at_checkout inside its atomic block,
+                # so the PerkUsage row is consumed and Perk.uses_count is
+                # incremented even though the order is only Hold_Pending.
+                # Cancelling the hold without reversing leaks the quota
+                # permanently: check_and_expire_hold's scheduled task exits
+                # early on order_status == 'Cancelled' (its guard) before
+                # STEP D, so the expiry path cannot reverse it later.
+                #
+                # Best-effort: a missing offer_code (None/empty) is a no-op
+                # inside reverse_perk_usage_at_cancellation. Do not let a
+                # reversal failure abort the cancellation — wrap in its own
+                # try/except and log, matching check_and_expire_hold's
+                # STEP D pattern.
+                try:
+                    from .utils import reverse_perk_usage_at_cancellation
+                    perk_rollback_message = reverse_perk_usage_at_cancellation(order)
+                    logger.info(f"🎁 Promo Perk Engine (hold cancel): {perk_rollback_message}")
+                except Exception as perk_err:
+                    logger.error(f"❌ Failed to reverse perk usage on hold cancel: {str(perk_err)}")
 
                 # 3. Mark order as cancelled
                 order.order_status = 'Cancelled'
@@ -1571,7 +1612,7 @@ def process_order_cancellation(request, order_number):
                 
                 if net_cash_pool_cny > 0:
                     # Apply the admin fee (e.g., 5%) to the cash refund
-                    admin_fee_rate = decimal.Decimal('0.05')
+                    admin_fee_rate = CANCELLATION_ADMIN_FEE_RATE
                     net_cash_refund_base = net_cash_pool_cny * (decimal.Decimal('1.00') - admin_fee_rate)
                     net_cash_refund_foreign = net_cash_refund_base * exchange_rate
                     
@@ -1623,6 +1664,19 @@ def process_order_cancellation(request, order_number):
 
             # Save the system alerts safely down to the logs
             timestamp_str = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
+            # Reverse perk usage. The evaluate_cancellation_details gate
+            # above refuses orders with discount > 0 (the common case for
+            # a perk-applied order reaching this branch), so in practice
+            # this path rarely sees a perk-marked order. But staff-initiated
+            # cancellations and any future path that bypasses the gate can
+            # reach here with order.offer_code set — reverse defensively so
+            # the quota does not leak. No-op if offer_code is empty.
+            try:
+                from .utils import reverse_perk_usage_at_cancellation
+                perk_rollback_message = reverse_perk_usage_at_cancellation(order)
+                logger.info(f"🎁 Promo Perk Engine (paid cancel): {perk_rollback_message}")
+            except Exception as perk_err:
+                logger.error(f"❌ Failed to reverse perk usage on paid cancel: {str(perk_err)}")
             order.order_status = 'Cancelled'
             order.delivery_note = f"{order.delivery_note or ''}\n\n[System Alert - {timestamp_str}]: Order cancelled via Web. Saved cancellation metrics successfully."
             

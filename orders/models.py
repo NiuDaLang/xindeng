@@ -1,4 +1,4 @@
-# orders.models.py
+# orders/models.py
 from django.db import models
 from accounts.models import Account
 from accounts.data import DESTINATIONS_FOR_INPUT
@@ -413,7 +413,27 @@ class Order(models.Model):
         # 4. Handle fully completed states ('All_Dispatched', 'Delivered')
         # Return all tracking numbers assigned to this order
         return self.tracking_records.all()
-    
+
+    @property
+    def is_cancellable_via_ui(self):
+        """
+        Whether the customer-facing Cancel button should be shown and
+        process_order_cancellation will accept the request.
+
+        Hold_Pending (unpaid) orders are ALWAYS cancellable via UI — they
+        have no settlement to unwind, so the discount > 0 gate in
+        evaluate_cancellation_details (which exists for paid orders) does
+        not apply. Paid orders are cancellable only when
+        can_be_cancelled_online is True.
+
+        Mirrors the _is_unpaid_hold gate in process_order_cancellation.
+        If that gate changes, change this too, or the button and the view
+        will disagree.
+        """
+        if self.order_status == 'Hold_Pending' and not self.is_ordered:
+            return True
+        return self.can_be_cancelled_online
+
 
 class OrderProduct(models.Model):
     order                   = models.ForeignKey(Order, on_delete=models.CASCADE, related_name='items')
