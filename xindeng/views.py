@@ -14,6 +14,13 @@ from django.http import HttpResponse
 from carts.utils import get_currency_format, get_or_lock_checkout_rate
 from core.currency import foreign_symbol
 
+from core.policies import (
+    EPRODUCT_CANCEL_WINDOW_DAYS,
+    CANCELLATION_ADMIN_FEE_PCT,
+    BANK_HOLD_HOURS,
+    # etc. as needed
+)
+
 
 def home(request):
     valid_products = Product.products.filter(
@@ -354,7 +361,17 @@ def shipping_policy(request):
 
 
 def after_sales_service(request):
-    return render(request, 'pages/after_sales_service.html', {})
+    from accounts.models import CustomerVoucher
+    from datetime import timedelta
+    voucher_validity_days = 365  # matches CustomerVoucher.save() expiry_date
+
+    context = {
+        'eproduct_cancel_window_days': EPRODUCT_CANCEL_WINDOW_DAYS,
+        'cancellation_admin_fee_pct': CANCELLATION_ADMIN_FEE_PCT,
+        'bank_hold_hours': BANK_HOLD_HOURS,
+        'voucher_validity_days': voucher_validity_days,
+    }
+    return render(request, 'pages/after_sales_service.html', context)
 
 
 def how_to_order(request):

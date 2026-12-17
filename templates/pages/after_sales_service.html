@@ -38,10 +38,10 @@
         <!-- 🔍 INTERACTIVE ZOOM BUTTON MATRIX INTERFACE -->
         <div class="join border border-base-200 shadow-sm bg-base-100 select-none">
           <button onclick="executeDiagramZoom(1.15)" class="btn btn-sm btn-ghost join-item text-xs font-serif font-bold transition-all hover:bg-base-200/50" title="Zoom In">
-            <i class="fa-solid fa-magnifying-glass-plus text-primary mr-1"></i> 放大 +
+            <i class="fa-solid fa-magnifying-glass-plus text-primary mr-1"></i> Enlarge｜放大 +
           </button>
           <button onclick="executeDiagramZoom(0.85)" class="btn btn-sm btn-ghost join-item text-xs font-serif font-bold transition-all hover:bg-base-200/50" title="Zoom Out">
-            <i class="fa-solid fa-magnifying-glass-minus text-base-content/60 mr-1"></i> 縮小 -
+            <i class="fa-solid fa-magnifying-glass-minus text-base-content/60 mr-1"></i> Shrink｜縮小 -
           </button>
           <button onclick="executeDiagramZoom(0)" class="btn btn-sm btn-ghost join-item text-[10px] font-sans text-base-content/40 transition-all hover:bg-base-200/50" title="Reset View">
             重置 Reset
@@ -55,56 +55,55 @@
           class="w-full overflow-auto flex justify-start sm:justify-center bg-base-50/40 p-4 rounded-xl border border-base-200/60 min-h-[30rem] scrollbar-thin relative cursor-grab active:cursor-grabbing select-none">
 
         <div id="mermaid-zoom-target-canvas" class="mermaid transition-transform duration-200 ease-out origin-top-left sm:origin-top w-auto min-w-[760px] py-2">
-          graph TD
-            %% 🌟 Syntax-Compliant Class Style Definitions
-            classDef default font-family:sans-serif,font-size:11px;
-            classDef startNode fill:#f3f4f6,stroke:#e5e7eb,stroke-width:1px,font-weight:bold;
-            classDef decisionNode fill:#4b9aaa/0.06,stroke:#4b9aaa/0.4,stroke-width:1px,font-weight:bold;
-            classDef actionNode fill:#0284c7/0.06,stroke:#0284c7/0.4,stroke-width:1px;
-            classDef successNode fill:#16a34a/0.08,stroke:#16a34a/0.4,stroke-width:1px,font-weight:bold;
-            classDef errorNode fill:#dc2626/0.08,stroke:#dc2626/0.4,stroke-width:1px,font-weight:bold;
+graph TD
+    %% Class style definitions
+    classDef default font-family:sans-serif,font-size:11px;
+    classDef startNode fill:#f3f4f6,stroke:#e5e7eb,stroke-width:1px,font-weight:bold;
+    classDef decisionNode fill:#4b9aaa/0.06,stroke:#4b9aaa/0.4,stroke-width:1px,font-weight:bold;
+    classDef actionNode fill:#0284c7/0.06,stroke:#0284c7/0.4,stroke-width:1px;
+    classDef successNode fill:#16a34a/0.08,stroke:#16a34a/0.4,stroke-width:1px,font-weight:bold;
+    classDef errorNode fill:#dc2626/0.08,stroke:#dc2626/0.4,stroke-width:1px,font-weight:bold;
 
-            %% 🌟 Strict Version 11 Structural Layout Nodes
-            A("Buyer Initiates Cancellation <br> 買家發起取消申請") --> B{"Is Dispatched? <br> 商品是否已發貨?"}
-            class A startNode; class B decisionNode;
+    A("Buyer Initiates Cancellation<br/>買家發起取消申請") --> B{"Is Dispatched?<br/>商品是否已發貨?"}
+    class A startNode; class B decisionNode;
 
-            B -- "Yes / 是" --> C("Hard Lock: Contact Helpdesk <br> 線上鎖定: 請聯絡客服手動處置")
-            class C errorNode;
+    B -- "Yes / 是" --> C("Hard Lock:<br/>Contact Helpdesk<br/>線上鎖定：請聯絡客服手動處置")
+    class C errorNode;
 
-            B -- "No / 否" --> D{"Product Type <br> 商品品類審查"}
-            class D decisionNode;
+    B -- "No / 否" --> D{"Product Type<br/>商品品類審查"}
+    class D decisionNode;
 
-            D -- "E-Product / 數位商品" --> E{"Claimed or >7 Days? <br> 已下載或超過7天?"}
-            D -- "Voucher Gift / 儲值禮券" --> F{"Partially Used? <br> 禮券是否已被部分消費?"}
-            D -- "Physical / 實體產品" --> G{"Producer Cancellable? <br> 是否支持客製化取消?"}
-            class E,F,G decisionNode;
+    D -- "E-Product<br/>數位商品" --> E{"Claimed or<br/>&gt; {{ eproduct_cancel_window_days }} Days?<br/>已下載或超過{{ eproduct_cancel_window_days }}天?"}
+    D -- "Voucher Gift<br/>儲值禮券" --> F{"Partially Used?<br/>禮券是否已被<br/>部分消費?"}
+    D -- "Physical<br/>實體產品" --> G{"Producer Cancellable?<br/>是否支持客製化取消?"}
+    class E,F,G decisionNode;
 
-            E -- "Yes / 是" --> C
-            F -- "Yes / 是" --> C
-            G -- "No / 否" --> H("Deduct Product Cancellation Fee <br> 扣除商品自訂客製化損耗費")
-            class H actionNode;
+    E -- "Yes / 是" --> C
+    F -- "Yes / 是" --> C
+    G -- "No / 否" --> H("Deduct Product<br/>Cancellation Fee<br/>扣除商品客製化<br/>損耗費")
+    class H actionNode;
 
-            E -- "No / 否" --> I{"User Identity <br> 買家身份校驗"}
-            F -- "No / 否" --> I
-            G -- "Yes / 是" --> I
-            H --> I
-            class I decisionNode;
+    E -- "No / 否" --> I{"User Identity<br/>買家身份校驗"}
+    F -- "No / 否" --> I
+    G -- "Yes / 是" --> I
+    H --> I
+    class I decisionNode;
 
-            I -- "Member / 註冊會員" --> J{"Payment Vector <br> 原始支付通路結構"}
-            I -- "Guest / 匿名訪客" --> K("Ask Refund Pathway <br> 彈出視窗詢問退款路徑")
-            class J,K decisionNode;
+    I -- "Member<br/>註冊會員" --> J{"Payment Vector<br/>原始支付通路結構"}
+    I -- "Guest<br/>匿名訪客" --> K("Ask Refund Pathway<br/>彈出視窗詢問退款路徑")
+    class J,K decisionNode;
 
-            J -- "100% Store Voucher / 100% 全額儲值購物金" --> L("Instant 100% Store Credit Restore <br> 自動即時無痕退回錢包餘額")
-            J -- "Split / Gateway Cash / 混合拆分-原管道現金退款" --> M("Restore Voucher Portion + Deduct 5% Admin Fee on Cash <br> 原面值退回代金券 + 現金部分扣除5%手續費原路退回")
-            class L,M successNode;
+    J -- "100% Store Voucher<br/>100% 全額儲值購物金" --> L("Instant Store Credit Restore<br/>(net of cancellation fee, no gateway fee)<br/>即時退回錢包（扣除損耗費）")
+    J -- "Split / Gateway Cash<br/>混合拆分-原管道現金退款" --> M("Restore Voucher Portion<br/>+ Deduct {{ cancellation_admin_fee_pct }}% Admin Fee on Cash<br/>原面值退回代金券 +<br/>現金部分扣{{ cancellation_admin_fee_pct }}%手續費")
+    class L,M successNode;
 
-            K -- "Choose Store Credit / 選擇退回儲值金（免手續費）" --> N("Generate Encrypted Claim Link <br> 寄送包含1年效期的儲值金領取註冊連結")
-            K -- "Choose Original Cash / 選擇退回原始支付管道（扣除5%行政費）" --> O{"Original Gateway <br> 判斷原線上/線下通路"}
-            class N,O actionNode; class O decisionNode;
+    K -- "Choose Store Credit<br/>選擇退回儲值金（免手續費）" --> N("Generate Encrypted Claim Link<br/>寄送1年效期儲值金領取註冊連結")
+    K -- "Choose Original Cash<br/>選擇退回原支付管道<br/>（扣{{ cancellation_admin_fee_pct }}%行政費）" --> O{"Original Gateway<br/>判斷原線上/線下通路"}
+    class N,O actionNode; class O decisionNode;
 
-            O -- "Online PayPal/Stripe / 線上即時網關 (PayPal/Stripe) 自動刷退" --> P("Auto Gateway Reversal <br> 原路網關自動刷退返還")
-            O -- "Offline Bank Transfer / 香港公司帳戶線下轉帳 (FPS/跨境電匯)" --> Q("Initiation Email Sent: Request Bank Details <br> 發送首階段信件: 索取香港/跨境匯款帳戶明細")
-            class P,Q successNode;
+    O -- "Online PayPal / Stripe<br/>線上即時網關<br/>（由客服處理刷退）" --> P("Gateway Reversal (team-processed)<br/>原路網關刷退返還")
+    O -- "Offline Bank Transfer<br/>線下香港公司轉帳<br/>(FPS / SWIFT)" --> Q("Initiation Email Sent:<br/>Request Bank Details<br/>發送首階段信件：索取匯款明細")
+    class P,Q successNode;
         </div>
       </div>
     </div>
@@ -145,8 +144,8 @@
               <tr>
                 <td class="font-bold py-3">Digital E-Products<br><span class="text-[10px] opacity-40 font-normal">三維電子產品</span></td>
                 <td>
-                  Cancellable strictly within <strong class="text-primary font-bold">7 days of payment confirmation</strong>, provided the cryptographic high-speed server download link remains completely <strong class="text-warning font-bold">unclaimed</strong>.
-                  <br><span class="text-[10px] opacity-50 block mt-0.5">自付款確認起 7 天內且「未點擊領取/下載數位產品」之前，允許線上全額退款。自第 8 天起權限將永久鎖定。</span>
+                  Cancellable strictly within <strong class="text-primary font-bold">{{ eproduct_cancel_window_days }} days of payment confirmation</strong>, provided the cryptographic high-speed server download link remains completely <strong class="text-warning font-bold">unclaimed</strong> — after day {{ eproduct_cancel_window_days }} the option is permanently closed.
+                  <br><span class="text-[10px] opacity-50 block mt-0.5">自付款確認起 {{ eproduct_cancel_window_days }} 天內且「未點擊領取/下載數位產品」之前，允許線上全額退款。自第 8 天起權限將永久鎖定。</span>
                 </td>
                 <td class="font-serif text-[10px] text-error font-bold">Non-Refundable<br>下載後不可退</td>
               </tr>
@@ -180,7 +179,7 @@
           <div class="border border-base-200 rounded-xl p-4 bg-base-50/30 flex items-start gap-3">
             <div class="p-2 bg-warning/10 rounded-lg text-warning mt-0.5"><i class="fa-solid fa-percent text-sm"></i></div>
             <div class="space-y-1 min-w-0">
-              <h4 class="font-serif font-bold text-xs text-base-content/90">5% Gateway Administrative Fee ｜ 5% 金融管道手續費</h4>
+              <h4 class="font-serif font-bold text-xs text-base-content/90">{{ cancellation_admin_fee_pct }}% Gateway Administrative Fee ｜ {{ cancellation_admin_fee_pct }}% 金融管道手續費</h4>
               <p class="text-[11px] text-base-content/60 leading-normal font-sans">
                 Applies **exclusively to the cash/gateway** segment of a refund to cover third-party processing and manual audit overhead. Vouchers are returned at 100% value.
                 <br><span class="text-[10px] opacity-75 block mt-1">僅針對「現金/刷卡原路退回」部分收取，用以充抵第三方支付網關手續費及跨境人工審核開支。若選擇全額轉為儲值金則完全免除此費用。</span>
@@ -212,8 +211,16 @@
             Non-Member Store Credit Claim Rules<br>匿名訪客購物金申領與帳戶轉換機制
           </h3>
           <p class="text-[11px] font-sans opacity-85 leading-relaxed">
-            When a casual guest buyer requests a refund via store credits, our system dispatches an encrypted registration link to their verified checkout email. 
-            <br><span class="opacity-70 text-[10px] block mt-1.5 font-sans leading-normal">當非註冊會員（訪客）選擇以「100%全額購物金」形式退款時，系統將向其結算信箱自動發送一條高強度加密的註冊帳戶連結。訪客點擊該專屬連結完成新會員註冊後，原先孤立的退款面值將在 1 秒內自動激活並掛載至新錢包中，享 1 年（365天）全功能消費折抵。</span>
+              When a casual guest buyer requests a refund as store credit, our system dispatches an encrypted
+              account-registration link to their verified checkout email. Once the guest clicks the link and
+              completes registration, the previously orphaned refund value is activated and mounted into the
+              new wallet within one second — valid for {{ voucher_validity_days }} days (one year) of full
+              store credit.
+              <br>
+              <span class="opacity-70 text-[10px] block mt-1.5 font-sans leading-normal">
+                當非註冊會員（訪客）選擇以「100%全額購物金」形式退款時，系統將向其結算信箱自動發送一條高強度加密的註冊帳戶連結。
+                訪客點擊該專屬連結完成新會員註冊後，原先孤立的退款面值將在 1 秒內自動激活並掛載至新錢包中，享 1 年（{{ voucher_validity_days }}天）全功能消費折抵。
+              </span>
           </p>
         </div>
       </div>
@@ -257,16 +264,23 @@
   mermaid.initialize({ 
     startOnLoad: true, 
     theme: 'base',
+    flowchart: {
+      htmlLabels: true,
+      wrappingWidth: 280,   // px — wraps node and edge labels longer than 280px
+      useMaxWidth: false,
+      nodeSpacing: 30,
+      rankSpacing: 50,
+      curve: 'basis',
+    },
     themeVariables: {
       primaryColor: '#4b9aaa',
       lineColor: '#e5e7eb',
       textColor: '#1f2937',
       fontFamily: 'sans-serif'
     },
-    // 🌟 THE CSS INJECTION FIX: Forces the vector graphics engine to scale text elements safely
     themeCSS: `
       .node text, .edgeLabel text, .label text {
-        font-size: 14px !important;
+        font-size: 12px !important;
         font-weight: 500 !important;
       }
     `

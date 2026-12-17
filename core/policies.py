@@ -21,6 +21,8 @@ lock). There is no VOUCHER_LOCK_MINUTES constant anymore. See
 carts.utils._lock_vouchers_for_session and the 2026-12-07 design.
 """
 
+from decimal import Decimal
+
 # Session-pinned display-rate validity. Every page that shows a foreign
 # equivalent pins a rate once on load (via carts.utils.get_or_lock_checkout_rate)
 # and treats it as authoritative for this many hours. Beyond that, the
@@ -88,3 +90,20 @@ BIRTHDAY_WINDOW_DAYS = 7
 # birthday window, but keyed off the customer's signup anniversary
 # rather than their date of birth.
 PERK_ANNIVERSARY_WINDOW_DAYS = 7
+
+# Cancellation / refund policy constants (displayed on the
+# after_sales_service page and enforced in
+# orders.views.process_order_cancellation). Keep in sync:
+# the policy page and the cancellation view both read these.
+#
+# 5% administrative fee on the cash/gateway segment of a refund.
+# Applied AFTER the per-line cancellation_fee_pct (from
+# Order.evaluate_cancellation_details). Voucher refunds skip this
+# fee (vouchers are returned at full net value).
+CANCELLATION_ADMIN_FEE_RATE = Decimal('0.05')
+CANCELLATION_ADMIN_FEE_PCT = 5   # display integer for template
+
+# The default per-variation cancellation_fee_pct is 0.00; the
+# actual per-line fee comes from ProductVariation.cancellation_fee_pct.
+# If a global default is wanted, put it here; currently the model
+# default is Decimal('0.00').
