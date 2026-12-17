@@ -1,7 +1,7 @@
 # orders/utils.py
 from django.core.cache import cache
 from accounts.data import DEFAULT_EXCHANGE_RATE_VS_CNY, INTERNAL_CURRENCY_ADJUSTMENT, CURRENCY_SYMBOL, INTEGER_CURRENCIES
-from core.policies import DOWNLOAD_TOKEN_INSTANT_HOURS
+from core.policies import DOWNLOAD_TOKEN_INSTANT_HOURS, BANK_HOLD_HOURS
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
 from .models import Order, OrderProduct
@@ -335,7 +335,7 @@ def generate_order_confirmation_pdf(order_id):
     if is_bank_transfer:
         p1 = (
             "Thank you for your order. Your item(s) have been reserved for 72 hours.<br/>"
-            "感謝您的訂購！您的商品庫存已為您保留 72 小時。"
+            f"感謝您的訂購！您的商品庫存已為您保留 {BANK_HOLD_HOURS} 小時。"
         )
         p2 = (
             "Please complete your bank transfer within this 72-hour window. "
@@ -343,7 +343,7 @@ def generate_order_confirmation_pdf(order_id):
             "product(s) parcel is dispatched. Please note: if payment is not "
             "received by the end of this period, the order will be treated as "
             "cancelled and we cannot guarantee stock retention.<br/>"
-            "請在 72 小時內完成銀行轉帳。經確認付款後，我們將在您的實體產品包裹"
+            f"請在 {BANK_HOLD_HOURS} 小時內完成銀行轉帳。經確認付款後，我們將在您的實體產品包裹"
             "發出時通知您。請注意：若逾期未收到款項，本訂單將視為取消，"
             "我們亦無法保證為您保留商品庫存，敬請留意。"
         )
@@ -1171,16 +1171,33 @@ def execute_atomic_voucher_deduction(user, session_key, session_input_amount):
         deduction = min(voucher.balance, remaining_to_deduct)
         voucher.balance -= deduction
         
-        # 💡 CLEANUP: Clear out active session locks upon final balance deduction
+        # Gotcha 136: every lock-clear must touch all five fields. The
+        # authoritative field is locked_amount — is_locked is legacy.
+        # Leaving locked_amount set would make get_cash_voucher_detailed_
+        # balance under-report available funds by the deducted amount
+        # (available = balance − locked_amount), permanently, because
+        # _lock_vouchers_for_session filters on balance__gt=F('locked_amount')
+        # and would skip the row forever once balance == locked_amount.
+        #
+        # last_touched_at is cleared for the same reason the other four
+        # are: the admin's lock_state gate reads locked_amount > 0, so a
+        # stale locked_amount would also render 🟢 ACTIVE / 🟡 ABANDONED
+        # on a paid voucher.
         voucher.is_locked = False
         voucher.locked_at = None
         voucher.locked_by_session = None
+        voucher.locked_amount = Decimal('0.00')
+        voucher.last_touched_at = None
         
         if voucher.balance <= 0:
             voucher.is_used = True
             voucher.used_date = timezone.now()
             
-        voucher.save(update_fields=['balance', 'is_used', 'used_date', 'is_locked', 'locked_at', 'locked_by_session'])
+        voucher.save(update_fields=[
+            'balance', 'is_used', 'used_date',
+            'is_locked', 'locked_at', 'locked_by_session',
+            'locked_amount', 'last_touched_at',
+        ])
         
         usage_records.append({
             'voucher_instance': voucher,
