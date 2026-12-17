@@ -196,11 +196,18 @@ class CustomerVoucherAdmin(admin.ModelAdmin):
         """
         qs = super().get_queryset(request).select_related('owner', 'refunded_from_order')
 
+        # Mirrors carts.utils._bank_hold_q exactly. The
+        # payment_method="BANK_TRANSFER" filter is load-bearing: without
+        # it the Subquery would also count a PayPal invoice that is
+        # un-settled (transient, but possible between capture and the
+        # order_settled flip) — and gotcha 135 says the admin and the
+        # dashboard predicate must stay in lockstep.
         bank_hold_subq = (
             ProformaInvoice.objects
             .filter(
                 user=OuterRef('owner'),
                 is_ordered=True,
+                payment_method="BANK_TRANSFER",
                 order_settled=False,
                 inventory_hold_expiry__gt=timezone.now(),
                 voucher_applied__gt=0,
@@ -279,6 +286,7 @@ class CustomerVoucherAdmin(admin.ModelAdmin):
             .filter(
                 user_id=obj.owner_id,
                 is_ordered=True,
+                payment_method="BANK_TRANSFER",
                 order_settled=False,
                 inventory_hold_expiry__gt=timezone.now(),
                 voucher_applied__gt=0,
