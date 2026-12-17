@@ -448,7 +448,7 @@ def htmx_invalid_voucher_response(request, voucher_balance, title, text, icon="e
     context = {"cash_voucher_balance": voucher_balance}
     response = render(request, 'store/partials/voucher_input.html', context)
     response['HX-Trigger'] = json.dumps({
-        "erroMssg": {  # Ensure this matches your JS event listener
+        "errorMssg": {
             "title": title,
             "text": text,
             "icon": icon

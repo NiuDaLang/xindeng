@@ -2653,9 +2653,9 @@ def checkout(request):
                     if request.headers.get("HX-Request"):
                         response = HttpResponse(status=200)
                         response["HX-Trigger"] = json.dumps({
-                            "errorMsg": {
+                            "errorMssg": {
                                 "title": "Insufficient Funds｜現金券餘額不足",
-                                "html": "Your remaining voucher balance is currently allocated to an unpaid pending order hold.<br>您的現金券餘額目前已分配至另一筆待付款的保留訂單中，無法重複折抵。",
+                                "text": "Your remaining voucher balance is currently allocated to an unpaid pending order hold.<br>您的現金券餘額目前已分配至另一筆待付款的保留訂單中，無法重複折抵。",
                                 "redirect_url": "/carts/cart"
                             }
                         })
