@@ -106,7 +106,6 @@ def get_paypal_client_token(request):
         return JsonResponse({"error": "Network connection error.", "details": str(e)}, status=500)
 
 
-# paypal.py (Part 2 - Creation, Capture, and Callback Processors)
 @require_POST
 def create_paypal_order(request):
     """
@@ -238,6 +237,10 @@ def create_paypal_order(request):
                     r_first = email_handle
                     r_last = "Buyer"
 
+            _offer_session = request.session.get("offer_applied", {}) or {}
+            _offer_code = (_offer_session.get("offer_code") or "").strip().upper() \
+                if request.user.is_authenticated else ""
+
             order = Order.objects.create(
                 user=user, order_number=proforma_invoice_number, email=proforma_order.email,
                 recipient_first_name=r_first, 
@@ -271,6 +274,7 @@ def create_paypal_order(request):
                 total_due_foreign=proforma_order.total_due_foreign, 
                 locked_exchange_rate=proforma_order.locked_exchange_rate,
                 currency_code=proforma_order.currency_code,
+                offer_code=_offer_code,
                 ip=ip, 
                 is_ordered=False, 
                 order_status="New"
@@ -320,11 +324,12 @@ def create_paypal_order(request):
             print(f"PayPal Transaction Initialized Successfully! ID: {result_json.get('id')}")
             return JsonResponse({"id": result_json.get("id")}, status=200)
         else:
-            # L4: clear the stamp — this attempt produced no PayPal
-            # order, so it must not block takeover.
-            ProformaInvoice.objects.filter(
-                proforma_order_number=proforma_invoice_number,
-            ).update(payment_started_at=None)
+            # The old L4 stamp-clear (ProformaInvoice.payment_started_at=None)
+            # was removed 2026-12-12 along with force_takeover_voucher. The
+            # field itself was deleted, so referencing it here raised
+            # FieldError on the error branch — turning a clean 400 JSON
+            # response into a 500. Nothing replaces it: the finalized-cart
+            # and drift guards cover what the takeover flow used to.
             print(f"PayPal API Error Status: {api_response.status_code} | Body: {api_response.body}")
             return JsonResponse({"error": "PayPal rejected order configuration parameters."}, status=400)
 
@@ -430,6 +435,15 @@ def capture_paypal_order(request):
 
                     order.recipient_email = proforma_order.recipient_email
                     order.gift_message = proforma_order.gift_message
+                    # Backfill offer_code: create_paypal_order may have
+                    # created the Order row without it (order_created=False
+                    # means get_or_create's defaults are ignored). Setting
+                    # it here ensures reverse_perk_usage_at_cancellation has
+                    # the code to reverse on a later cancellation. Also
+                    # handles legacy orders created before create_paypal_order
+                    # was patched.
+                    if offer_code and request.user.is_authenticated:
+                        order.offer_code = (offer_code or "").strip().upper()
                     
                     active_cart = proforma_order.cart
                     cart_items = CartItem.objects.filter(cart=active_cart, is_active=True)
