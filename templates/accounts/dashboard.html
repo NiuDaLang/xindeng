@@ -334,6 +334,7 @@ function updateFlashSaleCountdowns() {
             h10: container.querySelector('#flip_hour_tens.flip-score-card'),
             d1: container.querySelector('#flip_day_ones.flip-score-card'),
             d10: container.querySelector('#flip_day_tens.flip-score-card'),
+            d100: container.querySelector('#flip_day_hundreds.flip-score-card'),
         };
 
         const s = Math.floor((distance % (1000 * 60)) / 1000);
@@ -348,7 +349,8 @@ function updateFlashSaleCountdowns() {
         updateCard(els.h1, h % 10);
         updateCard(els.h10, Math.floor(h / 10));
         updateCard(els.d1, d % 10);
-        updateCard(els.d10, Math.floor(d / 10));
+        updateCard(els.d10, Math.floor(d / 10) % 10);
+        updateCard(els.d100, Math.floor(d / 100));
     });
 }
 

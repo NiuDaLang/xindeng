@@ -475,6 +475,35 @@ class Perk(models.Model):
     def safe_min_spending(self):
         return self.min_spending_requirement or 0
 
+    @property
+    def safe_featured_image_url(self):
+        """
+        The featured image URL, or a static fallback if no image is set
+        OR the storage layer cannot resolve the stored name.
+
+        Mirrors Product.safe_image_url (store/models.py). Templates use
+        this instead of `perk.featured_image.url` directly — ImageField
+        raises ValueError when the field is empty, which 500s the whole
+        dashboard_offers page (the --dynamic-bg url() in the coupon card
+        evaluates the field unconditionally).
+
+        The default lives at static/images/default-perk.webp, already
+        present in the tree.
+
+        Do NOT use ImageField.default= for this. The default is a
+        MEDIA_ROOT-relative path (uploads go to perks/), not a static()
+        URL, and writing a fake path into every new Perk would make an
+        un-uploaded image look populated. The property is the right
+        layer.
+        """
+        if self.featured_image:
+            try:
+                return self.featured_image.url
+            except ValueError:
+                pass
+        from django.templatetags.static import static
+        return static('images/default-perk.webp')
+
     class FundingSource(models.TextChoices):
         PLATFORM = 'PLATFORM', 'Platform-funded'
         ARTISAN  = 'ARTISAN',  'Artisan-funded (price-based)'

@@ -1,3 +1,4 @@
+<!-- templates/accounts/dashboard_offers.html -->
 <title>{{ page_title }}</title>
 {% load static %}
 {% load humanize %}
@@ -36,8 +37,7 @@
                         <!-- 🎟️ START ADAPTIVE COUPON WRAPPER CORE -->
                         <!-- Flips layout dynamically: flex-row (Desktop landscape) | max-md:flex-col (Mobile portrait) -->
                         <div class="coupon aspect-[2/1.2] xxs:aspect-2/1 mx-auto my-5"
-                            style="--dynamic-bg: url('{{ up.perk.featured_image.url }}'); --watermark: '{{ up.perk.code }}';">
-
+                            style="--dynamic-bg: url('{{ up.perk.safe_featured_image_url }}'); --watermark: '{{ up.perk.code }}';">
                             <!-- A. THE SIDE/TOP ACCENT ANCHOR STRIP -->
                             <div class="coupon_left xs:w-1/5 bg-neutral-900/70 backdrop-blur-xs flex items-center justify-center p-3 text-center shrink-0 min-h-[3.5rem] w-[15%] max-md:border-b md:border-r-2 md:border-dashed border-black/20">
                                 <div class="-rotate-90 white-space-nowrap font-serif font-black tracking-widest text-[7px] xxs:text-[10px] sm:text-[11px] md::text-[12px] uppercase text-amber-400 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
@@ -127,6 +127,11 @@
                                         <!-- DAYS -->
                                         <div class="flex flex-col">
                                             <div class="flex">
+                                                <!-- hundreds -->
+                                                <div id="flip_day_hundreds" class="flip-score-card text-white text-[10px] xxs:text-[12px] md:text-[14px] font-mono bg-neutral" data-prev="">
+                                                    <div class="top"></div>
+                                                    <div class="bottom"></div>
+                                                </div>
                                                 <!-- tens -->
                                                 <div id="flip_day_tens" class="flip-score-card text-white text-[10px] xxs:text-[12px] md:text-[14px] font-mono bg-neutral" data-prev="">
                                                     <div class="top"></div>
@@ -199,4 +204,4 @@
             </div>
         {% endif %}
     </div>
-</div>                        
+</div>
