@@ -286,6 +286,16 @@ def check_and_expire_hold(order_id):
                 if update_fields_list:
                     order.save(update_fields=update_fields_list)
                     logger.info(f"✅ In-Flight Save: Secured payment flags for Order #{order.order_number} on fields: {update_fields_list}")
+
+                # Backlog 62: stamp sold_at on every line now that this order
+                # is paid. The hold's OrderProduct rows were created by
+                # place_order with ordered=False; this is the settle flip.
+                # Only stamp when this is a paid order (the else-branch is
+                # the payment_confirmed case) and only lines not yet stamped
+                # (idempotent if the task is re-run).
+                OrderProduct.objects.filter(
+                    order=order, sold_at__isnull=True,
+                ).update(sold_at=timezone.now())
                 
                 return f"Payment verification cleared in flight window for order {order.order_number}. Active tracking state preserved."
 
@@ -517,3 +527,4 @@ def send_artisan_new_order_email_task(order_id, creator_id):
         logger.exception(f"💥 Artisan new-order email failed: {e}")
         # Retry safe — idempotent, artisan can be notified again if needed
         raise
+

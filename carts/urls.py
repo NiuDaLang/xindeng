@@ -10,7 +10,6 @@ urlpatterns = [
     path("update_exchange_rate_api/", views.update_exchange_rate_api, name="update_exchange_rate_api"),
 
     # cart
-    path("add_to_cart/", views.add_to_cart, name="add_to_cart"),
     path("get_cart_item_info/", views.get_cart_item_info, name="get_cart_item_info"),
     path("cart/", views.cart, name="cart"),
 

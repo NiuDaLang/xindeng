@@ -460,6 +460,20 @@ class OrderProduct(models.Model):
     is_claimed              = models.BooleanField(default=False)
     claim_timestamp         = models.DateTimeField(null=True, blank=True)
 
+    # Set when the parent Order is paid (Order.is_ordered flips True).
+    # Used by the stock-badge helper to distinguish sold units from
+    # in-flight carts. Backfilled for existing ordered lines by the
+    # data migration below.
+    sold_at                 = models.DateTimeField(
+                                null=True, blank=True, db_index=True,
+                                help_text=(
+                                    "Set when this line's parent Order is paid "
+                                    "(is_ordered=True). Null on unpaid holds and "
+                                    "on lines created before this field existed "
+                                    "until backfilled."
+                                ),
+                              )
+
     # Voucher Product Specific Usage Control Vectors
     issued_voucher_uuid     = models.UUIDField(null=True, blank=True)
     is_partially_used       = models.BooleanField(default=False)

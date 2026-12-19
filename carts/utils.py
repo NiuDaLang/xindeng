@@ -444,6 +444,101 @@ def annotate_cart_line_participation(cart_items, perk):
     return result
 
 
+def annotate_cart_line_stock(cart_items):
+    """
+    Per-line stock / purchasability dict for the cart row (Backlog 62).
+
+    Returns {CartItem.pk: {
+        "out_of_stock": bool,     # cannot be purchased at all: not purchasable,
+                                  # or stock exhausted and the line holds none
+        "unavailable": bool,      # variation/product deactivated/deleted/unpublished
+        "available_stock": int,   # compute_available_stock(line.quantity) — the
+                                  # "remaining addable" figure
+        "at_max": bool,           # line.quantity >= total available (can't add more)
+        "line_holds_last": bool,  # stock total == line.quantity (customer holds
+                                  # the last unit; not "out of stock" for them)
+    }}
+    """
+    result = {}
+    for line in cart_items:
+        variation = line.product_variation
+        if variation is None:
+            result[line.pk] = {
+                "out_of_stock": True,
+                "available_stock": 0,
+                "unavailable": True,
+                "at_max": True,
+                "line_holds_last": False,
+                "total_stock": 0,
+            }
+            continue
+        purchasable = variation.is_purchasable
+        available = variation.compute_available_stock(line.quantity)
+        raw_available = variation.compute_available_stock(0)  # stock (or 1 for instant)
+        at_max = (not variation.is_instant_eproduct) and (line.quantity >= raw_available)
+        # "Out of stock" for the customer = not purchasable, OR stock is 0 and
+        # they hold nothing. If they hold the last unit (qty == stock), they
+        # already secured it — that is not "out of stock" for them, just at_max.
+        out_of_stock = (not purchasable) or (raw_available <= 0 and line.quantity <= 0)
+        result[line.pk] = {
+            "out_of_stock": out_of_stock,
+            "available_stock": available,
+            "unavailable": not purchasable,
+            "at_max": at_max,
+            "line_holds_last": (not out_of_stock) and at_max and line.quantity > 0,
+            "total_stock": raw_available,
+        }
+    return result
+
+
+def stock_error_response(title, text, icon="error"):
+    """
+    Canonical HTMX refusal for stock / purchasability gates (Backlog 62).
+
+    Returns 204 so the swap target (#product-purchase-panel, the cart
+    row, etc.) is left untouched, and fires errorMssg with `text` (not
+    `html`) — gotcha 139: main.js listens only for errorMssg and reads
+    payload.text. `errorMsg` / `erroMssg` are silent failures.
+
+    Unifies the trigger shape across add_to_cart_htmx, add_wish_to_cart,
+    update_cart_item_qty, and checkout()'s bounce so the client listener
+    never has to branch on endpoint.
+    """
+    response = HttpResponse(status=204)
+    response['HX-Trigger'] = json.dumps({
+        "errorMssg": {
+            "title": title,
+            "text": text,
+            "icon": icon,
+        }
+    })
+    return response
+
+
+def render_stock_status_oob(item_id, stock_info):
+    """
+    OOB span for the cart row's Stock line. Mirrors the branches in
+    cart_item_row.html so the page-load render and the update_cart_item_qty
+    OOB agree.
+    """
+    if stock_info["unavailable"]:
+        inner = '<span class="font-mono font-bold text-error">Unavailable｜已下架</span>'
+    elif stock_info["line_holds_last"]:
+        inner = '<span class="font-mono font-bold text-warning">Last Unit in Cart｜已保留最後庫存</span>'
+    elif stock_info["out_of_stock"]:
+        inner = '<span class="font-mono font-bold text-error">Out of Stock｜缺貨</span>'
+    else:
+        inner = (
+            f'<span class="font-mono font-bold">'
+            f'{stock_info["total_stock"]}｜庫存 · {stock_info["available_stock"]}｜可加'
+            f'</span>'
+        )
+    return (
+        f'<span id="stock_status_{item_id}" hx-swap-oob="true">'
+        f'{inner}</span>'
+    )
+
+
 def htmx_invalid_voucher_response(request, voucher_balance, title, text, icon="error"):
     context = {"cash_voucher_balance": voucher_balance}
     response = render(request, 'store/partials/voucher_input.html', context)

@@ -5,9 +5,9 @@
 {% load static %}
 <div class="list bg-base-200 rounded-box shadow-md md:mb-20 pt-5 font-sans">
     {% for item in cart_items %}
+    {% with stock_info=cart_line_stock|lookup:item.pk %}
     <div id="cart_item_{{item.id}}">
         <div class="flex flex-col md:flex-row gap-3 p-3 sm:p-5 relative min-w-0 w-full">
-            
             <!-- LEFT UTILITY: Item Counter Node (Pushed to the left edge safely) -->
             <div class="cart_item_counter hidden xs:flex text-2xl -mt-[5px] font-thin opacity-30 tabular-nums flex-shrink-0 select-none">
                 {% if forloop.counter < 10 %}<span>0</span>{% endif %}
@@ -59,7 +59,18 @@
                         </div>
                         {% if item.product_variation.product.is_physical %}
                             <div>
-                                <b>Stock｜當前庫存：&nbsp;</b><span class="font-mono font-bold">{{item.product_variation.stock}}</span>
+                                <b>Stock｜庫存：</b>
+                                <span id="stock_status_{{ item.id }}">
+                                    {% if stock_info.unavailable %}
+                                        <span class="font-mono font-bold text-error">Unavailable｜已下架</span>
+                                    {% elif stock_info.line_holds_last %}
+                                        <span class="font-mono font-bold text-warning">Last Unit in Cart｜已保留最後庫存</span>
+                                    {% elif stock_info.out_of_stock %}
+                                        <span class="font-mono font-bold text-error">Out of Stock｜缺貨</span>
+                                    {% else %}
+                                        <span class="font-mono font-bold">{{ stock_info.total_stock }} Stock｜庫存 · {{ stock_info.available_stock }} Remaining｜可加</span>
+                                    {% endif %}
+                                </span>
                             </div>
                             <div>
                                 <b>From｜發貨地：&nbsp;</b>中國
@@ -90,35 +101,10 @@
                 <div class="flex flex-col min-[481px]:flex-row items-center justify-between gap-3 pt-3 border-t border-base-300/40 w-full text-xs">
                     <!-- 1. LEFT-CENTER GROUP: QUANTITY FORM & COHESIVE PRICE STACK -->
                     <div class="flex items-center justify-between min-[481px]:justify-start gap-4 w-full min-[481px]:w-auto flex-1 min-w-0">
-                        <form hx-post="{% url 'update_cart_item_qty' item.id %}"
-                            hx-target="#cart_summary"
-                            class="join flex w-[4.5rem] h-8 bg-base-100 border border-base-300 rounded-xl overflow-hidden p-0 flex-shrink-0 shadow-inner">
-                            {% csrf_token %}
-                            <input type="number"
-                                id="quantity_input_{{item.id}}"
-                                name="quantity"
-                                class="qty join-item w-[2.75rem] font-mono font-bold text-center bg-transparent focus:outline-none text-xs border-none pointer-events-none p-0" 
-                                value="{{item.quantity}}"
-                                readonly />
-
-                            <div class="join-item flex flex-col justify-between w-[1.75rem] h-full border-l border-base-200 bg-base-50">
-                                <!-- 💡 PLUS BUTTON: Automatically locked if initial item count already equals available warehouse stock numbers -->
-                                <button type="submit"
-                                        id="plus_btn_{{item.id}}"
-                                        class="h-1/2 cursor-pointer hover:bg-base-200 active:scale-95 flex justify-center items-center font-bold text-[10px] border-b border-base-200 select-none p-0 disabled:opacity-30 disabled:cursor-not-allowed disabled:bg-base-200/50"
-                                        {% if item.quantity >= item.product_variation.stock %}disabled{% endif %}
-                                        onclick="let btn = document.getElementById('quantity_input_{{item.id}}'); if(parseInt(btn.value) < {{item.product_variation.stock}}) { btn.value++; btn.setAttribute('value', btn.value); }">
-                                    +
-                                </button>
-                                <button type="submit"
-                                        id="minus_btn_{{item.id}}"
-                                        class="h-1/2 cursor-pointer hover:bg-base-200 active:scale-95 flex justify-center items-center font-bold text-[10px] select-none p-0 disabled:opacity-30 disabled:cursor-not-allowed disabled:bg-base-200/50"
-                                        onclick="let btn = document.getElementById('quantity_input_{{item.id}}'); if(parseInt(btn.value) > 1) { btn.value--; btn.setAttribute('value', btn.value); }">
-                                    -
-                                </button>
-                            </div>
-                        </form>
-                                                <!-- COHESIVE PRICING BLOCK -->
+                        <div id="quantity_form_wrapper_{{item.id}}">
+                            {% include 'store/partials/cart_qty_form.html' with item=item stock_info=stock_info %}
+                        </div>
+                        <!-- COHESIVE PRICING BLOCK -->
                         <div class="flex flex-col text-right min-[481px]:text-left font-sans justify-center min-w-0 pr-1">
                             <span id="subtotal_{{item.id}}" class="font-mono text-xs sm:text-sm font-extrabold text-base-content leading-tight">
                                 ¥&nbsp;{{item.subtotal|floatformat:2|intcomma}}
@@ -133,7 +119,12 @@
                                 {% endif %}
                                 
                                 <!-- 💡 INLINE STOCK ALERT MARGIN TARGET: Micro-container waiting for server side OOB notifications -->
-                                <span id="stock_alert_message_{{item.id}}" class="inline-block transition-all duration-300"></span>
+                                <!-- <span id="stock_alert_message_{{item.id}}" class="inline-block transition-all duration-300"></span> -->
+                                <span id="stock_alert_message_{{ item.id }}" class="inline-block transition-all duration-300">
+                                    {% if stock_info.at_max or stock_info.out_of_stock or stock_info.unavailable %}
+                                        <span class="text-[9px] font-bold text-error bg-error/10 px-1.5 py-0.5 rounded ml-1 animate-pulse">Max Available｜已達庫存上限</span>
+                                    {% endif %}
+                                </span>
                             </div>
                         </div>
                     </div>
@@ -203,6 +194,7 @@
             <div class="divider opacity-30 my-1"></div>
         {% endif %}
     </div>
+    {% endwith %}
     {% endfor %}
 
     <!-- MASTER FOOTER LEDGER BLOCK -->

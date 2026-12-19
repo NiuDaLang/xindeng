@@ -221,6 +221,12 @@ def confirm_bank_payment_admin_action(modeladmin, request, queryset):
                 # This locks 'ordered=True' into the database, allowing your status engine to read them correctly!
                 order_products.update(ordered=True, payment=payment)
 
+                # Backlog 62: stamp sold_at on every line now that this order
+                # is paid (admin-confirmed bank transfer). The lines were
+                # created by place_order with ordered=False; this is the
+                # settle flip. Idempotent: only lines without sold_at.
+                order_products.filter(sold_at__isnull=True).update(sold_at=timezone.now())
+
                 # 🌟 STEP 5: RUN THE ADVANCED STATUS TRACKING ENGINE FINAL PASS
                 # Now that lines are 'ordered=True' and 'is_dispatched=True', your Chrono Engine 
                 # will calculate your self-vouchers as 'Completed' or 'Processing' flawlessly!

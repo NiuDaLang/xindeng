@@ -510,8 +510,8 @@ def capture_paypal_order(request):
                     order.is_ordered = True
                     order.ordered_at = timezone.now()
                     order.update_fulfillment_status()
-                    order.save() 
-
+                    order.save(update_fields=['payment', 'is_ordered', 'ordered_at'])
+                    
                     created_vouchers = []
 
                     # Relocate items securely over to structural OrderProduct tables
@@ -549,8 +549,9 @@ def capture_paypal_order(request):
                             quantity=item.quantity,
                             product_price=variation.price,
                             ordered=True,
-                            fulfilled_by=variation.product.creator,   # 🌟 NEW — auto-attributed
-                            fulfillment_started_at=timezone.now(),     # 🌟 NEW — payment just cleared
+                            fulfilled_by=variation.product.creator,
+                            fulfillment_started_at=timezone.now(),
+                            sold_at=timezone.now(),
                         )
                     
                         # Stock was already deducted by create_paypal_order
@@ -593,6 +594,10 @@ def capture_paypal_order(request):
                         elif getattr(variation.product, 'is_digital', False) and getattr(variation.product, 'digital_fulfillment_type', 'INSTANT') == 'INSTANT':
                             from orders.utils import issue_download_token
                             issue_download_token(order_prod)
+
+                    # Any line that existed before this capture (e.g. a
+                    # prior attempt) gets stamped too.
+                    order.items.filter(sold_at__isnull=True).update(sold_at=timezone.now())
 
                     # Snapshot commission + discount attribution
                     for op in OrderProduct.objects.filter(order=order):

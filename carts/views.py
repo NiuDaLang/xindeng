@@ -29,7 +29,7 @@ htmx_invalid_offer_response, handle_perk_status, htmx_invalid_voucher_response, 
 get_grand_total_before_voucher, update_applied_voucher, update_total_payable, get_currency_format, broadcast_cart_change, \
 get_or_lock_checkout_rate, get_cash_voucher_balance, update_costs_oobs, get_cart_totals, update_header_cart_summary,\
 get_cart_summary_oob, annotate_cart_line_participation, _unlock_vouchers_for_session, _lock_vouchers_for_session,\
-refresh_applied_voucher_lock
+refresh_applied_voucher_lock, annotate_cart_line_stock, stock_error_response, render_stock_status_oob
 
 from accounts.models import Perk, CustomerVoucher, UserPerk, UserProfile, PerkUsage
 from .forms import ProformaInvoiceForm
@@ -216,81 +216,6 @@ def update_exchange_rate_api(request):
 
 
 @require_POST
-def add_to_cart(request):
-    user = request.user if request.user.is_authenticated else None
-
-    product_sku_id = request.POST["product_sku_id"]
-    product = ProductVariation.objects.get(id=int(product_sku_id))
-    quantity_added = int(request.POST.get("quantity"))
-
-    # get cart
-    try:
-        if user:
-            cart = Cart.objects.get(user=user) if Cart.objects.filter(user=user) else Cart.objects.create(cart_id=_cart_id(request), user=user)
-            # if item was in wishlist, delete from wishlist
-            if UserProductList.objects.filter(user=user, product_variation=product, list_type='WISHLIST').first():
-                wishlist_item = UserProductList.objects.get(user=user, product_variation=product, list_type='WISHLIST')
-                wishlist_item.delete()
-
-        else:
-            cart = Cart.objects.get(cart_id=_cart_id(request))
-    except Cart.DoesNotExist:
-        cart = Cart.objects.create(cart_id=_cart_id(request))
-        cart.save()
-
-    # get cart-item
-    try:
-        # if already in cart, add quantity
-        cart_item = CartItem.objects.get(product_variation=product, cart=cart)
-        cart_item.quantity += quantity_added
-        cart_item.save()
-    except CartItem.DoesNotExist:
-        cart_item = CartItem.objects.create(
-            product_variation = product,
-            cart = cart,
-            quantity = quantity_added,
-            user = user if user else None
-        )
-        cart_item.save()
-    
-    # get all existing cart-items after the cart_item is saved
-    try:
-        cart_items = CartItem.objects.filter(cart=cart, is_active=True)
-        cart_items_data = []
-        for item in cart_items:
-            cart_items_data.append({
-                'product_variation': str(item.product_variation),
-                'product': str(item.product_variation.product),
-                'cart': str(item.cart),
-                'quantity': item.quantity,
-                'price': item.product_variation.price,
-                'url': str(item.product_variation.product.get_url()),
-                'image_url': safe_image_url(item.product_variation.images),
-            })
-        has_physical_items = cart_items.filter(product_variation__product__is_physical=True).exists()
-        request.session["has_physical_items"] = bool(has_physical_items)
-
-    except Cart.DoesNotExist:
-        cart_items_count = 0
-        cart_items_sub_total = 0
-
-    cart_items_count = cart.get_items_count()
-    cart_items_sub_total = cart.get_cart_total()
-
-    context = {
-        "status": "success",
-        "cart_items_count": cart_items_count,
-        "cart_items_sub_total": cart_items_sub_total,
-        "cart_items": cart_items_data if cart_items else None,
-        "quantity_added": quantity_added
-    }
-
-
-    return JsonResponse(context)
-
-
-# htmx
-@require_POST
 def select_variation_htmx(request):
     """
     Surgically compiles and swaps left image containers and right choice panel modules
@@ -437,6 +362,40 @@ def add_to_cart_htmx(request):
     single_product = get_object_or_404(Product, id=int(product_id))
     product_var = get_object_or_404(ProductVariation, id=int(var_id))
     user = request.user if request.user.is_authenticated else None
+
+    # ── Backlog 62: purchasability + stock gate ──
+    # Refuse before any CartItem write. A deactivated variation, or one
+    # whose parent product is inactive / soft-deleted / unpublished, is
+    # refused regardless of stock. Otherwise the ceiling is
+    # compute_available_stock(existing_qty) — the cart-aware figure,
+    # not raw stock. Instant e-products are excluded from the stock
+    # ceiling (they are licensed once, capped to qty 1 below, not
+    # refused on stock grounds).
+    from .utils import stock_error_response
+    if not product_var.is_purchasable:
+        return stock_error_response(
+            "Unavailable｜已下架",
+            "This item is no longer available.<br>此商品已下架或不再販售。",
+        )
+    if not product_var.is_instant_eproduct:
+        if user:
+            _pre_cart_item = CartItem.objects.filter(
+                product_variation=product_var, cart__user=user, is_active=True,
+            ).first()
+        else:
+            _cart_id_val = _cart_id(request)
+            _pre_cart_item = CartItem.objects.filter(
+                product_variation=product_var,
+                cart__cart_id=_cart_id_val, is_active=True,
+            ).first()
+        _existing_qty = _pre_cart_item.quantity if _pre_cart_item else 0
+        _available_before = product_var.compute_available_stock(_existing_qty)
+        if quantity_added > _available_before:
+            return stock_error_response(
+                "Insufficient Stock｜庫存不足",
+                f"Only {_available_before} of this item remain available for your cart."
+                f"<br>此商品目前僅剩 {_available_before} 件可加入您的購物車。",
+            )
 
     # Retrieve or initialize the active basket container mapping
     if user:
@@ -908,6 +867,8 @@ def cart(request):
         # NEW (Commit 1b):
         "cart_line_participation": annotate_cart_line_participation(cart_items, _active_offer_perk),
         "cart_line_perk_code": _active_offer_code or "",
+        # Backlog 62: per-line stock / purchasability annotation.
+        "cart_line_stock": annotate_cart_line_stock(cart_items),
         # Commit 4b-final: active offer + voucher badge state
         "offer_code_active": _active_offer_code or "",
         "offer_discount_amount_active": _active_offer_discount,
@@ -1553,12 +1514,27 @@ def update_cart_item_qty(request, item_id):
     """
     htmx_htmls = []
     cart_item = get_object_or_404(CartItem, id=item_id)
-    product_stock = cart_item.product_variation.stock
+    variation = cart_item.product_variation
+    product_stock = variation.compute_available_stock(0) if variation else 0
     
     try:
         new_qty = int(request.POST.get('quantity', 1))
     except (ValueError, TypeError):
         new_qty = 1
+
+    # Backlog 62: refuse if the variation is not purchasable or has no
+    # available stock. Previously this clamped to 0 and saved a
+    # quantity=0 row (a phantom row that renders but doesn't count).
+    if variation is None or not variation.is_purchasable:
+        return stock_error_response(
+            "Unavailable｜已下架",
+            "This item is no longer available.<br>此商品已下架或不再販售。",
+        )
+    if not variation.is_instant_eproduct and product_stock <= 0:
+        return stock_error_response(
+            "Out of Stock｜暫時缺貨",
+            "This item is out of stock.<br>此商品目前缺貨。",
+        )
 
     # Enforce strict stock boundaries before writing to database logs
     if new_qty > product_stock:
@@ -1585,7 +1561,6 @@ def update_cart_item_qty(request, item_id):
     oob_updates, triggers = update_costs_oobs(request, cart, is_integer, foreign_currency_code, foreign_currency_symbol, locked_rate)
     
     # Render updated row pricing information
-    # Render updated row pricing information
     subtotal = cart_item.subtotal
     formatted_subtotal = intcomma(f"{subtotal:.2f}")
     subtotal_html = f'<span id="subtotal_{item_id}" hx-swap-oob="true" class="font-mono text-xs sm:text-sm font-extrabold text-base-content leading-tight">¥&nbsp;{formatted_subtotal}</span>'
@@ -1596,21 +1571,55 @@ def update_cart_item_qty(request, item_id):
     if updated_header_summary and str(updated_header_summary).strip():
         oob_updates.append(updated_header_summary)
 
-    # 🔒 SECURED INTERACTIVE CAPACITY GATES (OOB State Swaps)
-    if new_qty >= product_stock:
-        # 1. Lock the plus button and append an inline stock warning label
-        plus_btn_oob = f'<button id="plus_btn_{item_id}" hx-swap-oob="true" class="h-1/2 cursor-not-allowed bg-base-200/50 opacity-30 flex justify-center items-center font-bold text-[10px] border-b border-base-200 select-none p-0" disabled>+</button>'
-        alert_msg_oob = f'<span id="stock_alert_message_{item_id}" hx-swap-oob="true" class="text-[9px] font-bold text-error bg-error/10 px-1.5 py-0.5 rounded ml-1 animate-pulse">Max Available｜已達庫存上限</span>'
+    # Recompute the per-line annotation for this item only (stock may have
+    # been reduced by another session's checkout between page load and now).
+    _stock_info = {
+        "unavailable": not variation.is_purchasable,
+        "out_of_stock": (not variation.is_purchasable) or (product_stock <= 0 and new_qty <= 0),
+        "available_stock": variation.compute_available_stock(new_qty),
+        "at_max": (not variation.is_instant_eproduct) and (new_qty >= product_stock),
+        "line_holds_last": (
+            variation.is_purchasable
+            and product_stock > 0
+            and new_qty >= product_stock
+            and new_qty > 0
+        ),
+        "total_stock": product_stock,
+    }
+    print("line_holds_last: ", (
+            variation.is_purchasable
+            and product_stock > 0
+            and new_qty >= product_stock
+            and new_qty > 0
+        ))
+    oob_updates.append(render_stock_status_oob(item_id, _stock_info))
+
+    # Dim the quantity form when at max (or unavailable/out of stock).
+    _form_dim = _stock_info["at_max"] or _stock_info["out_of_stock"] or _stock_info["unavailable"]
+    form_html = render_to_string(
+        "store/partials/cart_qty_form.html",
+        {"item": cart_item, "stock_info": _stock_info, "form_dim": _form_dim},
+        request=request,
+    )
+    oob_updates.append(
+        f'<div id="quantity_form_wrapper_{item_id}" hx-swap-oob="outerHTML">'
+        f'{form_html}</div>'
+    )
+
+    # ── OOB stock alert message (the plus button is re-rendered inside
+    # the quantity_form_wrapper OOB above, so do not emit it separately —
+    # two elements with id="plus_btn_{id}" would conflict). ──
+    if _stock_info["at_max"] or _stock_info["out_of_stock"] or _stock_info["unavailable"]:
+        alert_msg_oob = (
+            f'<span id="stock_alert_message_{item_id}" hx-swap-oob="true" '
+            f'class="text-[9px] font-bold text-error bg-error/10 px-1.5 py-0.5 '
+            f'rounded ml-1 animate-pulse">Max Available｜已達庫存上限</span>'
+        )
     else:
-        # 2. Unlock the plus button and remove the stock warning label cleanly
-        plus_btn_oob = '''
-            <button id="plus_btn_%s" hx-swap-oob="true" class="h-1/2 cursor-pointer hover:bg-base-200 active:scale-95 flex justify-center items-center font-bold text-[10px] border-b border-base-200 select-none p-0" 
-                    onclick="let btn = document.getElementById('quantity_input_%s'); if(parseInt(btn.value) < %s) { btn.value++; btn.setAttribute('value', btn.value); }">+</button>
-        '''.strip() % (item_id, item_id, product_stock)
-        
-        alert_msg_oob = f'<span id="stock_alert_message_{item_id}" hx-swap-oob="true" class="inline-block transition-all duration-300"></span>'
-        
-    oob_updates.append(plus_btn_oob)
+        alert_msg_oob = (
+            f'<span id="stock_alert_message_{item_id}" hx-swap-oob="true" '
+            f'class="inline-block transition-all duration-300"></span>'
+        )
     oob_updates.append(alert_msg_oob)
 
     row_context = {
@@ -1642,7 +1651,11 @@ def add_wish_to_cart(request, wish_id):
     cart_item_list_container_was_physical = cart.needs_shipping
     
     wish_item = UserProductList.objects.filter(pk=wish_id, user=user, list_type="WISHLIST").first()
-    is_available = ProductVariation.objects.filter(pk=wish_item.product_variation.pk).first().stock > 0
+    is_available = bool(
+        wish_item
+        and wish_item.product_variation.is_purchasable
+        and wish_item.product_variation.compute_available_stock(0) > 0
+    )
 
     cart_was_not_empty = cart.get_items_count() > 0
 
@@ -1660,6 +1673,17 @@ def add_wish_to_cart(request, wish_id):
     if wish_item and is_available:
         try:
             with transaction.atomic():
+                _existing_ci = CartItem.objects.filter(
+                    cart=cart, product_variation=wish_item.product_variation, is_active=True
+                ).first()
+                _existing_qty = _existing_ci.quantity if _existing_ci else 0
+                _avail = wish_item.product_variation.compute_available_stock(_existing_qty)
+                if not wish_item.product_variation.is_instant_eproduct and _avail <= 0:
+                    return stock_error_response(
+                        "Insufficient Stock｜庫存不足",
+                        f"Only {_avail} of this item remain available for your cart."
+                        f"<br>此商品目前僅剩 {_avail} 件可加入您的購物車。",
+                    )
                 cart_item, item_created = CartItem.objects.get_or_create(
                     cart=cart,
                     product_variation=wish_item.product_variation,
@@ -1678,15 +1702,11 @@ def add_wish_to_cart(request, wish_id):
             return response
     elif wish_item and not is_available:
         wish_item_name = f'{wish_item.product_variation.product.product_name}｜{wish_item.product_variation.get_sku}'
-        response = HttpResponse(status=204)
-        response['HX-Trigger'] = json.dumps({
-            "infoMssg": {
-                "title": "Out of Stock!\n暫時缺貨！",
-                "html": f"{wish_item_name} is already in your favorites.!<br><br>{wish_item_name}已在您的收藏清單中！",
-                "icon": "error"
-            }
-        })
-        return response
+        return stock_error_response(
+            "Out of Stock!\n暫時缺貨！",
+            f"{wish_item_name} is out of stock or no longer available."
+            f"<br>{wish_item_name}已缺貨或不再販售。",
+        )
     elif not wish_item:
         need_broadcast = True
         
@@ -1718,6 +1738,7 @@ def add_wish_to_cart(request, wish_id):
         # drop the badge on the first cart mutation (gotcha 116).
         "cart_line_participation": annotate_cart_line_participation(updated_cart_items, _active_offer_perk),
         "cart_line_perk_code": _active_offer_code or "",
+        "cart_line_stock": annotate_cart_line_stock(updated_cart_items),
     }
     main_cart_html = render_to_string("store/partials/cart_item_row.html", cart_row_context, request=request)
     final_oob_fragments.append(f'<div id="cart_item_list_container" hx-swap-oob="true" class="w-full">{main_cart_html}</div>')
@@ -1921,6 +1942,7 @@ def delete_cart_item(request, item_id):
         # drop the badge on the first cart mutation (gotcha 116).
         "cart_line_participation": annotate_cart_line_participation(updated_cart_items, _active_offer_perk),
         "cart_line_perk_code": _active_offer_code or "",
+        "cart_line_stock": annotate_cart_line_stock(updated_cart_items),
     }
 
     main_cart_html = render_to_string("store/partials/cart_item_row.html", cart_row_context, request=request)
@@ -2088,6 +2110,7 @@ def add_to_wishlist(request, item_id):
         # drop the badge on the first cart mutation (gotcha 116).
         "cart_line_participation": annotate_cart_line_participation(updated_cart_items, _active_offer_perk),
         "cart_line_perk_code": _active_offer_code or "",
+        "cart_line_stock": annotate_cart_line_stock(updated_cart_items),
     }
     main_cart_html = render_to_string("store/partials/cart_item_row.html", cart_row_context, request=request)
     final_oob_fragments.append(f'<div id="cart_item_list_container" hx-swap-oob="true" class="w-full">{main_cart_html}</div>')
@@ -2355,6 +2378,42 @@ def checkout(request):
             return response
         messages.warning(request, "Your session has changed or your cart is empty.｜您的工作階段已變更或購物車已空，請重新檢視。")
         return redirect('cart')
+
+    # ── Backlog 62: pre-flight stock / purchasability check ──
+    # Any line whose variation is no longer purchasable (deactivated,
+    # product soft-deleted/unpublished) or whose cart quantity exceeds
+    # the cart-aware available stock blocks checkout and bounces to the
+    # cart, where the row is annotated out_of_stock.
+    _stock_problem = None
+    for _line in cart_items.select_related('product_variation'):
+        _v = _line.product_variation
+        if _v is None or not _v.is_purchasable:
+            _stock_problem = (
+                "An item in your cart is no longer available. "
+                "Please review your cart.｜購物車中有商品已下架或不再販售，請重新檢視購物車。"
+            )
+            break
+        if not _v.is_instant_eproduct and _v.compute_available_stock(0) < _line.quantity:
+            _stock_problem = (
+                f"Insufficient stock for {_v.get_sku()}. "
+                "Please adjust the quantity.｜"
+                f"{_v.get_sku()} 庫存不足，請調整數量。"
+            )
+            break
+    if _stock_problem:
+        if request.headers.get("HX-Request"):
+            response = HttpResponse("", status=200)
+            response["HX-Redirect"] = "/carts/cart/"
+            response["HX-Trigger"] = json.dumps({
+                "errorMssg": {
+                    "title": "Stock Changed｜庫存已變動",
+                    "text": _stock_problem,
+                    "icon": "error",
+                }
+            })
+            return response
+        messages.warning(request, _stock_problem)
+        return redirect("cart")
 
     # ── NEW: Validate applied voucher against DB ──
     # If another session executed a takeover between A's cart landing

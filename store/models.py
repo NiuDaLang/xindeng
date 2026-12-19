@@ -1,4 +1,4 @@
-# sotre.models.py
+# store/models.py
 from django.db import models
 from django.db.models import Q
 from category.models import Category
@@ -599,6 +599,29 @@ class ProductVariation(models.Model):
             and not self.product.is_voucher
         )
 
+    @property
+    def is_purchasable(self):
+        """
+        True when this variation can be added to a cart and ordered.
+
+        Combines the variation's own is_available flag with the parent
+        product's lifecycle state. Product.is_active / is_deleted /
+        status are the admin-side kill switches; a variation whose
+        product is soft-deleted or unpublished must not be purchasable
+        even if the variation row itself is still is_available=True.
+
+        Single source of truth: compute_available_stock() returns 0 when
+        this is False, so the storefront picker, the cart gate, the
+        checkout pre-flight, and the cart-row annotation all agree without
+        each re-implementing the predicate.
+        """
+        if not self.is_available:
+            return False
+        p = self.product
+        if p is None or not p.is_active or p.is_deleted or p.status != 'Published':
+            return False
+        return True   
+
     def compute_available_stock(self, quantity_in_cart=0):
         """
         Cart-aware availability figure for the storefront display.
@@ -610,11 +633,18 @@ class ProductVariation(models.Model):
         moment it's added to the cart, which is wrong: stock is a
         storefront-wide availability figure and every purchase is
         fulfilled independently. Skip the subtraction there.
+
+        Returns 0 for any variation that is not purchasable
+        (is_available=False, or the parent product is inactive /
+        soft-deleted / unpublished). That makes the deactivated/
+        deleted case fall out of the same ceiling the stock gate
+        already uses — see ProductVariation.is_purchasable.
         """
+        if not self.is_purchasable:
+            return 0
         if self.is_instant_eproduct:
             return self.stock
         return max(0, self.stock - quantity_in_cart)
-    
 
     def __str__(self):
         # 1. Cleanly extract and fallback text strings from parent relation rows safely

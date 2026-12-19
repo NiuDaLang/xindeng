@@ -1,0 +1,30 @@
+<!-- store/partials/cart_qty_form.html -->
+
+<form hx-post="{% url 'update_cart_item_qty' item.id %}"
+    hx-target="#cart_summary"
+    class="join flex w-[4.5rem] h-8 bg-base-100 border border-base-300 rounded-xl overflow-hidden p-0 flex-shrink-0 shadow-inner {% if stock_info.out_of_stock or stock_info.at_max or stock_info.unavailable %} opacity-60{% endif %}">
+    {% csrf_token %}
+    <input type="number"
+        id="quantity_input_{{item.id}}"
+        name="quantity"
+        class="qty join-item w-[2.75rem] font-mono font-bold text-center bg-transparent focus:outline-none text-xs border-none pointer-events-none p-0" 
+        value="{{item.quantity}}"
+        readonly />
+
+    <div class="join-item flex flex-col justify-between w-[1.75rem] h-full border-l border-base-200 bg-base-50">
+        <!-- 💡 PLUS BUTTON: Automatically locked if initial item count already equals available warehouse stock numbers -->
+        <button type="submit"
+                id="plus_btn_{{item.id}}"
+                class="h-1/2 cursor-pointer hover:bg-base-200 active:scale-95 flex justify-center items-center font-bold text-[10px] border-b border-base-200 select-none p-0 disabled:opacity-30 disabled:cursor-not-allowed disabled:bg-base-200/50"
+                {% if stock_info.out_of_stock or stock_info.at_max or stock_info.unavailable %}disabled{% endif %}
+                onclick="let btn = document.getElementById('quantity_input_{{item.id}}'); if(parseInt(btn.value) < {{ stock_info.total_stock }}) { btn.value++; btn.setAttribute('value', btn.value); }">
+            +
+        </button>
+        <button type="submit"
+                id="minus_btn_{{item.id}}"
+                class="h-1/2 cursor-pointer hover:bg-base-200 active:scale-95 flex justify-center items-center font-bold text-[10px] select-none p-0 disabled:opacity-30 disabled:cursor-not-allowed disabled:bg-base-200/50"
+                onclick="let btn = document.getElementById('quantity_input_{{item.id}}'); if(parseInt(btn.value) > 1) { btn.value--; btn.setAttribute('value', btn.value); }">
+            -
+        </button>
+    </div>
+</form>
