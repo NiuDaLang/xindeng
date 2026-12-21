@@ -13,6 +13,10 @@ from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.auth import AuthMiddlewareStack # For user sessions
 from channels.sessions import SessionMiddlewareStack # Required for guest session tracking
 
+from dotenv import load_dotenv
+
+
+load_dotenv()
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "xindeng.settings")
 

@@ -1,4 +1,5 @@
 # orders/views.py
+from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
 from carts.models import ProformaInvoice
 from carts.forms import ProformaInvoiceForm
@@ -810,6 +811,8 @@ def order_complete(request):
         "foreign_discount": format_accounting_currency(-raw_db_discount_fx if raw_db_discount_fx > 0 else 0, foreign_currency_symbol, is_integer),
         "foreign_voucher": format_accounting_currency(-raw_db_voucher_fx if raw_db_voucher_fx > 0 else 0, foreign_currency_symbol, is_integer),
         "foreign_total_due": format_accounting_currency(raw_db_payable_fx, foreign_currency_symbol, is_integer),
+
+        "bank_account": settings.XINDENG_BANK_ACCOUNTS.get(foreign_currency_code, {})
     }
 
     # 🔒 CLEAN SESSIONS IF RETRIEVED SAFELY
