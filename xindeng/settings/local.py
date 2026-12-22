@@ -74,4 +74,4 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_ROOT = BASE_DIR / "media"
 XINDENG_VAULT_ROOT = BASE_DIR / "private_digital_vault"
 
-DJANGO_VITE["default"]["dev_mode"] = DEBUG
+DJANGO_VITE["default"]["dev_mode"] = False
