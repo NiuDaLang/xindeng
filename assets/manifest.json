@@ -1,11 +1,53 @@
 {
+  "static/hero/tulip.svg": {
+    "file": "django-assets/tulip-0u8bYiIV.svg",
+    "src": "static/hero/tulip.svg"
+  },
+  "static/images/cube/1.png": {
+    "file": "django-assets/1-Crj7spU6.png",
+    "src": "static/images/cube/1.png"
+  },
+  "static/images/cube/2.png": {
+    "file": "django-assets/2-CqsZ2wlj.png",
+    "src": "static/images/cube/2.png"
+  },
+  "static/images/cube/3.png": {
+    "file": "django-assets/3-Hf1dzg5A.png",
+    "src": "static/images/cube/3.png"
+  },
+  "static/images/cube/4.png": {
+    "file": "django-assets/4-BGt0mZ0D.png",
+    "src": "static/images/cube/4.png"
+  },
+  "static/images/cube/5.png": {
+    "file": "django-assets/5-BV5nM7q7.png",
+    "src": "static/images/cube/5.png"
+  },
+  "static/images/cube/6.png": {
+    "file": "django-assets/6-Bu0QIjH3.png",
+    "src": "static/images/cube/6.png"
+  },
+  "static/images/logos/yoyofufu_orange_logo.png": {
+    "file": "django-assets/yoyofufu_orange_logo-CgSvHVVc.png",
+    "src": "static/images/logos/yoyofufu_orange_logo.png"
+  },
   "static/js/main.js": {
-    "file": "django-assets/main-BA3lqk6Q.js",
+    "file": "django-assets/main-DwEtf5El.js",
     "name": "main",
     "src": "static/js/main.js",
     "isEntry": true,
     "css": [
-      "django-assets/main-BNpXxLYC.css"
+      "django-assets/main-CG2HUjpk.css"
+    ],
+    "assets": [
+      "django-assets/tulip-0u8bYiIV.svg",
+      "django-assets/1-Crj7spU6.png",
+      "django-assets/5-BV5nM7q7.png",
+      "django-assets/3-Hf1dzg5A.png",
+      "django-assets/2-CqsZ2wlj.png",
+      "django-assets/4-BGt0mZ0D.png",
+      "django-assets/6-Bu0QIjH3.png",
+      "django-assets/yoyofufu_orange_logo-CgSvHVVc.png"
     ]
   }
 }
